@@ -1,0 +1,108 @@
+{
+  "profiles": [
+    {
+      "capabilities": {
+        "core.command.delete_file": {
+          "flag": true
+        },
+        "core.command.delete_file#path": {
+          "flag": true,
+          "kind": "string",
+          "required": true
+        },
+        "core.command.home": {
+          "flag": true
+        },
+        "core.command.pause_print": {
+          "flag": true
+        },
+        "core.command.resume_print": {
+          "flag": true
+        },
+        "core.command.send_file_info": {
+          "flag": true
+        },
+        "core.command.send_file_info#path": {
+          "flag": true,
+          "kind": "string",
+          "required": true
+        },
+        "core.command.send_info": {
+          "flag": true
+        },
+        "core.command.send_state_info": {
+          "flag": true
+        },
+        "core.command.set_bed_temperature": {
+          "flag": true
+        },
+        "core.command.set_bed_temperature#bed_temperature": {
+          "flag": true,
+          "kind": "integer",
+          "required": true,
+          "limit": 110,
+          "has_limit": true,
+          "has_min": true,
+          "unit": "celsius"
+        },
+        "core.command.set_chamber_led_intensity": {
+          "flag": true
+        },
+        "core.command.set_chamber_led_intensity#chamber.led_intensity": {
+          "flag": true,
+          "kind": "integer",
+          "required": true,
+          "limit": 100,
+          "has_limit": true,
+          "has_min": true,
+          "unit": "percent"
+        },
+        "core.command.set_nozzle_temperature": {
+          "flag": true
+        },
+        "core.command.set_nozzle_temperature#nozzle_temperature": {
+          "flag": true,
+          "kind": "integer",
+          "required": true,
+          "limit": 350,
+          "has_limit": true,
+          "has_min": true,
+          "unit": "celsius"
+        },
+        "core.command.set_speed": {
+          "flag": true
+        },
+        "core.command.set_speed#speed": {
+          "flag": true,
+          "kind": "integer",
+          "required": true,
+          "limit": 999,
+          "has_limit": true,
+          "has_min": true,
+          "unit": "percent"
+        },
+        "core.command.start_print": {
+          "flag": true
+        },
+        "core.command.start_print#path": {
+          "flag": true,
+          "kind": "string",
+          "required": true
+        },
+        "core.command.stop_print": {
+          "flag": true
+        },
+        "core.feature.file_upload": {
+          "flag": true
+        }
+      },
+      "device_type_id": "elegoo-cc2",
+      "firmware": {
+        "from": "2.1.1"
+      },
+      "firmware_device_type_id": "elegoo-cc2",
+      "model": "Centauri_Carbon_2"
+    }
+  ],
+  "schema": 1
+}

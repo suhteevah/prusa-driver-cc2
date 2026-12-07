@@ -1,0 +1,346 @@
+diff --git a/packages/svelte/src/shell/printer-cameras/camera-picture.svelte b/packages/svelte/src/shell/printer-cameras/camera-picture.svelte
+index fb66f61d..6f8caee7 100644
+--- a/packages/svelte/src/shell/printer-cameras/camera-picture.svelte
++++ b/packages/svelte/src/shell/printer-cameras/camera-picture.svelte
+@@ -22,7 +22,9 @@
+     alt,
+     watch,
+     view,
+-    playing = $bindable(false),
++    playing = $bindable(true),
++    // eslint-disable-next-line no-useless-assignment -- a bindable output: the effect below writes it for the caller.
++    streaming = $bindable(false),
+     class: className,
+     children,
+   }: {
+@@ -33,8 +35,10 @@
+     watch?: CameraWatch | undefined;
+     /** A module's own live view of the camera, drawn in place of the core's. */
+     view?: Snippet<[Camera]> | undefined;
+-    /** Whether the live view runs. A stream runs only while somebody asked for it. */
++    /** Whether the live view is wanted; true by default, so a camera plays as soon as it has a live view. A caller that binds it can stop it. */
+     playing?: boolean;
++    /** Set here, never by the caller: whether a live view is running, which a camera with stills only never has. */
++    streaming?: boolean;
+     class?: string | undefined;
+     /** Drawn over the picture, such as a badge. */
+     children?: Snippet;
+@@ -78,6 +82,9 @@
+       (camera.watch && watch !== undefined),
+   );
+   const live = $derived(livable && playing);
++  $effect(() => {
++    streaming = live;
++  });
+   // Whether the last live view did not start, which the picture says until
+   // it is played again.
+   let stalled = $state(false);
+diff --git a/packages/svelte/src/shell/printer-cameras/printer-cameras-panel.svelte b/packages/svelte/src/shell/printer-cameras/printer-cameras-panel.svelte
+index 540f6211..efa4c393 100644
+--- a/packages/svelte/src/shell/printer-cameras/printer-cameras-panel.svelte
++++ b/packages/svelte/src/shell/printer-cameras/printer-cameras-panel.svelte
+@@ -100,22 +100,29 @@
+   const altOf = (camera: string): string =>
+     t('printerDetailCameras.alt', { camera, printer: printerName });
+ 
+-  // The cameras whose live view a person started. A stream costs the
+-  // camera, the network and this server while it runs, so it runs only
+-  // while somebody asked for it.
+-  const playing = new SvelteSet<string>();
++  // The cameras whose live view a person stopped. Every other camera plays
++  // as soon as the tab shows it.
++  const stopped = new SvelteSet<string>();
++  // The cameras whose live view is running, which is what the Live badge says.
++  const streaming = new SvelteSet<string>();
++  const stream =
++    (name: string) =>
++    (on: boolean): void => {
++      if (on) streaming.add(name);
++      else streaming.delete(name);
++    };
+   const play =
+     (name: string) =>
+     (on: boolean): void => {
+-      if (on) playing.add(name);
+-      else playing.delete(name);
++      if (on) stopped.delete(name);
++      else stopped.add(name);
+     };
+ 
+   // A camera that goes is forgotten, so one added again under its name
+-  // starts on its still frame rather than playing.
++  // plays again.
+   $effect(() => {
+-    for (const name of playing) {
+-      if (!cameras.some((camera) => camera.name === name)) playing.delete(name);
++    for (const name of stopped) {
++      if (!cameras.some((camera) => camera.name === name)) stopped.delete(name);
+     }
+   });
+ 
+@@ -206,7 +213,7 @@
+             <Badge variant="secondary">
+               {t('printerDetailCameras.notServing')}
+             </Badge>
+-          {:else if playing.has(camera.name)}
++          {:else if streaming.has(camera.name)}
+             <Badge variant="outline">{t('printerDetailCameras.live')}</Badge>
+           {/if}
+         </CardTitle>
+@@ -236,7 +243,10 @@
+               alt={altOf(camera.name)}
+               {watch}
+               view={moduleView}
+-              bind:playing={() => playing.has(camera.name), play(camera.name)}
++              bind:playing={() => !stopped.has(camera.name), play(camera.name)}
++              bind:streaming={
++                () => streaming.has(camera.name), stream(camera.name)
++              }
+             />
+           </div>
+           <div class="flex min-w-0 flex-1 flex-col gap-4 text-sm">
+diff --git a/packages/svelte/src/shell/printer-cameras/printer-cameras-panel.svelte.test.ts b/packages/svelte/src/shell/printer-cameras/printer-cameras-panel.svelte.test.ts
+index 8daabceb..a7055e81 100644
+--- a/packages/svelte/src/shell/printer-cameras/printer-cameras-panel.svelte.test.ts
++++ b/packages/svelte/src/shell/printer-cameras/printer-cameras-panel.svelte.test.ts
+@@ -75,15 +75,10 @@ const shownOf = (name: string): string => {
+ };
+ 
+ describe('PrinterCamerasPanel', () => {
+-  it('draws each camera from its still frame until a person plays its live view', async () => {
++  it('plays each camera with a live view as soon as it is shown, until a person stops it', async () => {
+     await draw();
+ 
+     const name = `The camera bed-cam on ${PRINTER_NAME}`;
+-    await expect
+-      .element(page.getByRole('img', { name }))
+-      .toHaveAttribute('src', expect.stringContaining('#still-bed-cam'));
+-
+-    await page.getByRole('button', { name: 'Play bed-cam live' }).click();
+     await expect
+       .element(page.getByRole('img', { name }))
+       .toHaveAttribute('src', expect.stringContaining('#live-bed-cam'));
+@@ -93,23 +88,32 @@ describe('PrinterCamerasPanel', () => {
+     await expect
+       .element(page.getByRole('img', { name }))
+       .toHaveAttribute('src', expect.stringContaining('#still-bed-cam'));
++    expect(page.getByText('Live').query()).toBeNull();
++
++    await page.getByRole('button', { name: 'Play bed-cam live' }).click();
++    await expect
++      .element(page.getByRole('img', { name }))
++      .toHaveAttribute('src', expect.stringContaining('#live-bed-cam'));
+   });
+ 
+-  it('starts a camera added again under the name of one that played on its still frame', async () => {
++  it('plays a camera added again under the name of one a person stopped', async () => {
+     const settings = fakeSettings();
+     const all = listingOf(settings.items);
+     const { rerender } = await draw(settings);
+ 
+-    await page.getByRole('button', { name: 'Play bed-cam live' }).click();
++    await page.getByRole('button', { name: 'Stop bed-cam' }).click();
++    await expect
++      .element(page.getByRole('button', { name: 'Play bed-cam live' }))
++      .toBeVisible();
+     await rerender({
+       cameras: all.filter((camera) => camera.name !== 'bed-cam'),
+     });
+     await rerender({ cameras: all });
+ 
+     await expect
+-      .element(page.getByRole('button', { name: 'Play bed-cam live' }))
++      .element(page.getByRole('button', { name: 'Stop bed-cam' }))
+       .toBeVisible();
+-    expect(page.getByText('Live').query()).toBeNull();
++    await expect.element(page.getByText('Live')).toBeVisible();
+   });
+ 
+   it('offers to play only a camera that has a live view', async () => {
+@@ -283,8 +287,8 @@ describe('PrinterCamerasPanel', () => {
+       },
+     });
+ 
+-    await page.getByRole('button', { name: 'Play shelf-cam live' }).click();
+-
++    // It plays on its own as soon as it is shown, and a failed start is not
++    // tried again until a person presses play.
+     await expect
+       .element(
+         page.getByText(
+@@ -362,8 +366,6 @@ describe('PrinterCamerasPanel', () => {
+       },
+     });
+ 
+-    expect(page.getByText('module view of bed-cam').query()).toBe(null);
+-    await page.getByRole('button', { name: 'Play bed-cam live' }).click();
+     await expect
+       .element(page.getByText('module view of bed-cam'))
+       .toBeVisible();
+diff --git a/packages/svelte/src/shell/printer-detail/status/printer-status-panel.svelte b/packages/svelte/src/shell/printer-detail/status/printer-status-panel.svelte
+index ec2f840e..ce060a4f 100644
+--- a/packages/svelte/src/shell/printer-detail/status/printer-status-panel.svelte
++++ b/packages/svelte/src/shell/printer-detail/status/printer-status-panel.svelte
+@@ -105,10 +105,16 @@
+   // is gone, and the bindings below still read it once more.
+   const cameraName = (): string | undefined => camera?.camera.name;
+ 
+-  // The camera whose live view runs, so another camera starts on its still.
+-  let playingName = $state<string | undefined>(undefined);
++  // The camera whose live view a person stopped. Every other camera plays as
++  // soon as it is shown, except while the enlarged picture has taken it over.
++  let stoppedName = $state<string | undefined>(undefined);
++  // Whether the column's live view is running, which is what the Live badge says.
++  let streaming = $state(false);
++  let expandedName = $state<string | undefined>(undefined);
+   const playing = $derived(
+-    camera !== undefined && playingName === camera.camera.name,
++    camera !== undefined &&
++      stoppedName !== camera.camera.name &&
++      expandedName !== camera.camera.name,
+   );
+ 
+   // Whether the camera has a live view to open, rather than only its still.
+@@ -126,7 +132,6 @@
+   );
+   // The camera open at the size of the page rather than the column, and the
+   // one whose live view runs there, so another camera neither opens nor plays.
+-  let expandedName = $state<string | undefined>(undefined);
+   let expandedPlayingName = $state<string | undefined>(undefined);
+   let expandedPanel = $state<HTMLElement | null>(null);
+   // The enlarged picture opens on the live view when there is one, and takes
+@@ -134,7 +139,6 @@
+   const expand = (): void => {
+     if (camera === undefined) return;
+     expandedPlayingName = streams ? camera.camera.name : undefined;
+-    playingName = undefined;
+     expandedName = camera.camera.name;
+   };
+ 
+@@ -547,12 +551,13 @@
+                   bind:playing={
+                     () => playing,
+                     (on: boolean) => {
+-                      playingName = on ? cameraName() : undefined;
++                      stoppedName = on ? undefined : cameraName();
+                     }
+                   }
++                  bind:streaming
+                   class="rounded-sm"
+                 >
+-                  {#if playing}
++                  {#if streaming}
+                     <Badge
+                       variant="secondary"
+                       class="absolute start-2 top-2 gap-1.5 uppercase"
+diff --git a/packages/svelte/src/shell/printer-detail/status/printer-status-panel.svelte.test.ts b/packages/svelte/src/shell/printer-detail/status/printer-status-panel.svelte.test.ts
+index 29fa93f9..c373e1f3 100644
+--- a/packages/svelte/src/shell/printer-detail/status/printer-status-panel.svelte.test.ts
++++ b/packages/svelte/src/shell/printer-detail/status/printer-status-panel.svelte.test.ts
+@@ -372,16 +372,13 @@ describe('PrinterStatusPanel', () => {
+     await expect.poll(() => container.querySelector('img')).not.toBeNull();
+   });
+ 
+-  // The picture is the still frame until a person plays it, and only then
+-  // says it is live; stop brings the still back.
+-  it('plays the camera only when a person presses play, and says live only then', async () => {
++  // The camera plays as soon as it is shown and says it is live; stop brings
++  // the still back, and play starts it again.
++  it('plays the camera as soon as it is shown, and stops it when a person asks', async () => {
+     const { container } = await render(PrinterStatusPanel, {
+       props: props({ camera: FEED }),
+     });
+ 
+-    expect(container.textContent).not.toContain('Live');
+-
+-    await page.getByRole('button', { name: 'Play bed-cam live' }).click();
+     await expect.element(page.getByText('Live')).toBeVisible();
+ 
+     await page.getByRole('button', { name: 'Stop bed-cam' }).click();
+@@ -389,6 +386,9 @@ describe('PrinterStatusPanel', () => {
+       .element(page.getByRole('button', { name: 'Play bed-cam live' }))
+       .toBeVisible();
+     expect(container.textContent).not.toContain('Live');
++
++    await page.getByRole('button', { name: 'Play bed-cam live' }).click();
++    await expect.element(page.getByText('Live')).toBeVisible();
+   });
+ 
+   // A printer asking for a person between prints has nothing to put beside
+@@ -415,7 +415,6 @@ describe('PrinterStatusPanel', () => {
+     const { container } = await render(PrinterStatusPanel, {
+       props: props({ camera: FEED }),
+     });
+-    await page.getByRole('button', { name: 'Play bed-cam live' }).click();
+     await expect.element(page.getByText('Live')).toBeVisible();
+ 
+     const open = page.getByRole('button', {
+@@ -440,7 +439,7 @@ describe('PrinterStatusPanel', () => {
+     await expect.element(page.getByRole('dialog')).not.toBeInTheDocument();
+     await expect.element(open).toHaveFocus();
+     await expect
+-      .element(page.getByRole('button', { name: 'Play bed-cam live' }))
++      .element(page.getByRole('button', { name: 'Stop bed-cam' }))
+       .toBeVisible();
+   });
+ 
+@@ -465,21 +464,23 @@ describe('PrinterStatusPanel', () => {
+     await expectNoViolations(dialog.element());
+   });
+ 
+-  it('starts another camera on its still frame', async () => {
++  it('plays another camera even when a person stopped the last one', async () => {
+     const { rerender } = await render(PrinterStatusPanel, {
+       props: props({ camera: FEED }),
+     });
+-    await page.getByRole('button', { name: 'Play bed-cam live' }).click();
+-    await expect.element(page.getByText('Live')).toBeVisible();
++    await page.getByRole('button', { name: 'Stop bed-cam' }).click();
++    await expect
++      .element(page.getByRole('button', { name: 'Play bed-cam live' }))
++      .toBeVisible();
+ 
+     await rerender({
+       camera: { ...FEED, camera: { ...FEED.camera, name: 'side-cam' } },
+     });
+ 
+     await expect
+-      .element(page.getByRole('button', { name: 'Play side-cam live' }))
++      .element(page.getByRole('button', { name: 'Stop side-cam' }))
+       .toBeVisible();
+-    expect(page.getByText('Live').query()).toBe(null);
++    await expect.element(page.getByText('Live')).toBeVisible();
+   });
+ 
+   // A file still going up to this server shows beside the drop target, not
+diff --git a/packages/svelte/src/shell/printers/printer-frame.svelte.test.ts b/packages/svelte/src/shell/printers/printer-frame.svelte.test.ts
+index 694166cb..da452a24 100644
+--- a/packages/svelte/src/shell/printers/printer-frame.svelte.test.ts
++++ b/packages/svelte/src/shell/printers/printer-frame.svelte.test.ts
+@@ -87,6 +87,9 @@ describe('PrinterFrame with a camera', () => {
+   it('draws the whole still frame, named after the printer', async () => {
+     await render(PrinterFrame, { props: { row: row(), camera: FEED } });
+ 
++    // The live view plays on its own; stopping it shows the still under it.
++    await page.getByRole('button', { name: 'Stop bed-cam' }).click();
++
+     // The alt names the printer, because a wall of frames is a wall of
+     // pictures that otherwise read the same to a screen reader.
+     const picture = page.getByRole('img', { name: /MK4S #1234/ });
+@@ -94,13 +97,13 @@ describe('PrinterFrame with a camera', () => {
+     await expect.element(picture).toHaveClass(/object-contain/);
+   });
+ 
+-  it('plays the live view from the tile', async () => {
++  it('plays the live view as soon as the tile shows it, and stops on request', async () => {
+     await render(PrinterFrame, { props: { row: row(), camera: FEED } });
+ 
+-    await page.getByRole('button', { name: 'Play bed-cam live' }).click();
++    await page.getByRole('button', { name: 'Stop bed-cam' }).click();
+ 
+     await expect
+-      .element(page.getByRole('button', { name: 'Stop bed-cam' }))
++      .element(page.getByRole('button', { name: 'Play bed-cam live' }))
+       .toBeInTheDocument();
+   });
+ 

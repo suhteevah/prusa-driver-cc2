@@ -1,0 +1,3706 @@
+diff --git a/extensions/materials/CHANGELOG.md b/extensions/materials/CHANGELOG.md
+index 0a8b076c..7913bc92 100644
+--- a/extensions/materials/CHANGELOG.md
++++ b/extensions/materials/CHANGELOG.md
+@@ -7,6 +7,25 @@ Write the entry in the same change as the code. One bullet per behaviour a
+ person outside this repository can observe: a route, a setting, a screen, a
+ refusal. Name the route and the setting key, never a function or a file.
+ 
++## 0.3.0 - 2026-11-29
++
++### Added
++
++- `POST /tags/read` adds or finds the spool of a tag a reader read, and answers `{spool, state}` with `state` `created`, `found` or `archived`. Its `consumed_weight_g` starts a new spool's consumed count, so a printer that later reads the same tag does not take those grams off again.
++- `POST /spools/{id}/tag` gives a spool in stock a tag, and moves a reusable tag from the spool that has it. `previous` of `archive` or `keep` says what becomes of that spool, and while another spool has the tag, a call without it is refused with `materials/TAG_TAKEN`.
++- `POST /spools/{id}/tag` refuses a spool a printer reads with `materials/TAGGED_BY_PRINTER`.
++- A spool carries `source: "reader"` when a tag reader registered it.
++- The stock page marks a spool a tag reader registered with the NFC badge, as it marks a spool a printer read.
++
++### Changed
++
++- A printer that reads a tag a reader registered gets that same spool, not a new one.
++- `POST /spools/{id}/merge` also takes a spool a tag reader registered as its target, so a spool added by hand merges into it as into a printer spool.
++
++### Fixed
++
++- Catalogue packages and their spools show the right filament diameter. The OpenPrintTag database gives `filament_diameter` in millimetres (1.75), and it was read as micrometres, so `diameter_um` came out as 1 (2 for 2.85 mm). Diameters in older micrometre form (1750) still read correctly. Upgrading puts right packages and spools stored with 1, 2 or 3 (1750, 2850, 3000).
++
+ ## 0.2.8 - 2026-11-24
+ 
+ ### Changed
+diff --git a/extensions/materials/README.md b/extensions/materials/README.md
+index 41c96850..ac5931d7 100644
+--- a/extensions/materials/README.md
++++ b/extensions/materials/README.md
+@@ -249,7 +249,52 @@ per tool is not counted.
+ | `PUT /printers/{device}/tools/{tool}` | assign a material or a spool to a tool |
+ | `DELETE /printers/{device}/tools/{tool}` | unassign a tool |
+ | `POST /printers/{device}/tools/{tool}/spool` | add the spool the printer read off its NFC tag |
+-| `POST /spools/{id}/merge` | merge a manual spool into the spool a printer read |
++| `POST /spools/{id}/merge` | merge a manual spool into the spool a printer or a tag reader read |
++
++## Spools read by a tag reader
++
++A tag reader is a station that reads a spool's NFC tag and tells this module.
++A spool it registers has `source: "reader"`. The stock page marks it with the
++same NFC badge as a spool a printer read, and a spool added by hand can be
++merged into it.
++
++| route | purpose |
++| --- | --- |
++| `POST /tags/read` | add or find the spool of a tag the reader read |
++| `POST /spools/{id}/tag` | give a spool in stock a tag, and move a reusable tag to it |
++
++The caller sends the spool's key as `tag_uuid`, a uuid it derives from the
++tag. It is not the raw tag UID. Only `tag_uuid` is required. `material_uuid`,
++`package_uuid`, `color_rgba`, `full_weight_g` and `remaining_weight_g` describe
++a spool the catalogue does not hold. A `remaining_weight_g` above the stored
++`full_weight_g` is cut to it, as a scale reads a little high.
++
++`consumed_weight_g` is what the tag records as used. A new spool's consumed
++count starts from it. A printer that later reads the same tag reports the
++grams it has used, and the module takes off only what that count grew by, so
++the grams the tag already recorded are not taken off again. A spool that
++already has the tag keeps its count.
++
++The answer is `{spool, state}`, where `state` is one of these:
++
++- `created`: no spool had the tag, so the module made a reader spool.
++- `found`: a spool in stock has the tag. The module sets its remaining weight
++  when the spool is on no tool.
++- `archived`: an archived spool has the tag. The module answers it unchanged,
++  so the caller decides what to do.
++
++A tag can be reused. When a tag moves to a new spool, the next read gives
++`archived`, or `found` on the old spool. Send `POST /spools/{id}/tag` with
++`tag_uuid` and `previous` to move the tag to the new spool. `previous: "archive"`
++archives the old spool as consumed, and `previous: "keep"` leaves it as it is,
++in stock or archived. The old spool then gets a new uuid and the source
++`manual`. While another spool has the tag, a call without `previous` is
++refused with `materials/TAG_TAKEN` and `params.spool_id`, the old spool.
++`params.spool_id` is left out when that spool was removed while the call ran.
++A spool a printer reads is refused with `materials/TAGGED_BY_PRINTER`. A
++reader spool given a new tag gives up its old one.
++
++A printer that reads a tag a reader registered gets the same spool.
+ 
+ ## For other extensions
+ 
+@@ -279,6 +324,21 @@ refused and the extension goes on without it.
+ | `GET /materials?in_stock=true` | the materials with a spool in stock |
+ | `GET /materials/{uuid}` | one material's stock: spools, those on a printer, grams left |
+ 
++It writes with the same `routes.call`. These two routes are for a tag reader,
++described in [Spools read by a tag reader](#spools-read-by-a-tag-reader):
++
++| route | what another extension writes |
++| --- | --- |
++| `POST /tags/read` | adds or finds the spool of a tag a reader read |
++| `POST /spools/{id}/tag` | gives a spool in stock a tag, and moves a reusable tag to it |
++
++Like every route that is not a `GET`, each needs `operate_resource` on the
++Materials instance. The caller holds it, or the person it calls for does. The
++module asks for no more. `POST /spools/{id}/tag` without `previous` is refused
++with `materials/TAG_TAKEN` while another spool has the tag. That refusal is
++the caller's step to confirm: it asks its person, then sends the call again
++with `previous`.
++
+ It is told on the host's event stream (`bus.subscribe`):
+ 
+ | type | key | payload |
+diff --git a/extensions/materials/client/openapi.json b/extensions/materials/client/openapi.json
+index c2845a0d..9fe3ad3f 100644
+--- a/extensions/materials/client/openapi.json
++++ b/extensions/materials/client/openapi.json
+@@ -37,6 +37,8 @@
+               "materials/SPOOL_INVALID",
+               "materials/SPOOL_ON_ANOTHER_TOOL",
+               "materials/STORE_FAILED",
++              "materials/TAGGED_BY_PRINTER",
++              "materials/TAG_TAKEN",
+               "materials/TOOL_REFUSED"
+             ]
+           },
+@@ -679,15 +681,16 @@
+           "uuid": {
+             "type": "string",
+             "format": "uuid",
+-            "description": "The spool's own identity. A spool a printer reports carries the uuid of its tag."
++            "description": "The spool's own identity. A spool a printer or a tag reader read carries the uuid of its tag."
+           },
+           "source": {
+             "type": "string",
+             "enum": [
+               "manual",
+-              "printer"
++              "printer",
++              "reader"
+             ],
+-            "description": "Whether a person added the spool or a printer reported it."
++            "description": "Whether a person added the spool, a printer reported it, or a tag reader read it."
+           },
+           "material_uuid": {
+             "type": "string",
+@@ -1343,13 +1346,13 @@
+       },
+       "MergeRequest": {
+         "type": "object",
+-        "description": "The spool a printer reported that a spool added by hand is.",
++        "description": "The tagged spool that a spool added by hand is.",
+         "properties": {
+           "into": {
+             "type": "integer",
+             "format": "int64",
+             "minimum": 1,
+-            "description": "The id of the printer spool."
++            "description": "The id of the tagged spool."
+           }
+         },
+         "required": [
+@@ -1469,6 +1472,101 @@
+             "description": "The offset of the next page, absent on the last."
+           }
+         }
++      },
++      "TagRead": {
++        "type": "object",
++        "description": "A spool a tag reader read off its NFC tag. Only tag_uuid is required: the other fields describe the spool when the catalogue does not hold it.",
++        "properties": {
++          "tag_uuid": {
++            "type": "string",
++            "minLength": 1,
++            "description": "The uuid of the tag. It is the uuid of the spool."
++          },
++          "material_uuid": {
++            "type": "string",
++            "description": "The catalogue material's uuid."
++          },
++          "package_uuid": {
++            "type": "string",
++            "description": "The catalogue package's uuid."
++          },
++          "abbreviation": {
++            "type": "string",
++            "description": "The material's abbreviation, for a material the catalogue lacks."
++          },
++          "type": {
++            "type": "string",
++            "description": "The material's type, for a material the catalogue lacks."
++          },
++          "color_rgba": {
++            "type": "string",
++            "description": "The colour as #rrggbbaa."
++          },
++          "full_weight_g": {
++            "type": "number",
++            "minimum": 0,
++            "description": "The weight of a full spool. Left out is not said."
++          },
++          "remaining_weight_g": {
++            "type": "number",
++            "minimum": 0,
++            "description": "What is left of it. Left out is not said. It is not above full_weight_g."
++          },
++          "consumed_weight_g": {
++            "type": "number",
++            "minimum": 0,
++            "description": "What the tag records as used. A new spool's consumed count starts from it, so a printer that later reports the same grams off the tag does not take them off again. A spool that already has the tag keeps its count. Left out is 0 on a new spool."
++          }
++        },
++        "required": [
++          "tag_uuid"
++        ],
++        "additionalProperties": false
++      },
++      "TagReadAnswer": {
++        "type": "object",
++        "description": "The spool of a tag read and what the read did with it.",
++        "properties": {
++          "spool": {
++            "$ref": "#/components/schemas/Spool"
++          },
++          "state": {
++            "type": "string",
++            "enum": [
++              "created",
++              "found",
++              "archived"
++            ],
++            "description": "created is a spool made for a tag no spool had, found a spool in stock that had it, archived an archived spool that has it and is left as it was."
++          }
++        },
++        "required": [
++          "spool",
++          "state"
++        ]
++      },
++      "AttachTagRequest": {
++        "type": "object",
++        "description": "The tag to attach to a spool, and what becomes of the spool that has it.",
++        "properties": {
++          "tag_uuid": {
++            "type": "string",
++            "minLength": 1,
++            "description": "The uuid of the tag."
++          },
++          "previous": {
++            "type": "string",
++            "enum": [
++              "archive",
++              "keep"
++            ],
++            "description": "What becomes of the other spool that carries the tag: archive archives it as consumed, keep leaves it as it is, in stock or archived. Left out is refused with materials/TAG_TAKEN while another spool has the tag."
++          }
++        },
++        "required": [
++          "tag_uuid"
++        ],
++        "additionalProperties": false
+       }
+     },
+     "responses": {
+@@ -1486,7 +1584,7 @@
+   },
+   "info": {
+     "title": "materials",
+-    "version": "0.2.8",
++    "version": "0.3.0",
+     "description": "The routes materials serves. Every path is relative to the mount the host assigns, and the host serves this document rebased under it at \u003cmount\u003e/openapi.json. Every answer is JSON with snake_case fields and RFC 3339 times; a refusal is application/problem+json."
+   },
+   "openapi": "3.1.0",
+@@ -2651,8 +2749,8 @@
+     "/api/v1/modules/com.github.aux.prusa3d.materials/spools/{id}/merge": {
+       "post": {
+         "operationId": "merge-spool",
+-        "summary": "Merge a spool into the one a printer read",
+-        "description": "Says that a spool added by hand and a spool a printer read off its NFC tag are one spool. The printer spool keeps its uuid, its source and its values, and takes the location and the notes of the other where it has none. The spool added by hand leaves stock. Anything but a manual spool into a printer spool of the same material is materials/MERGE_REFUSED, and a manual spool on a tool is materials/SPOOL_ASSIGNED. Either spool archived is materials/SPOOL_ARCHIVED. The host takes operate_resource on the module's instance before this is called.",
++        "summary": "Merge a spool into the tagged spool it is",
++        "description": "Says that a spool added by hand and a spool read off its NFC tag are one spool. The tagged spool keeps its uuid, its source and its values, and takes the location and the notes of the other where it has none. The spool added by hand leaves stock. Anything but a manual spool into a tagged spool of the same material is materials/MERGE_REFUSED, and a manual spool on a tool is materials/SPOOL_ASSIGNED. Either spool archived is materials/SPOOL_ARCHIVED. The host takes operate_resource on the module's instance before this is called.",
+         "parameters": [
+           {
+             "name": "id",
+@@ -2677,7 +2775,51 @@
+         },
+         "responses": {
+           "200": {
+-            "description": "The printer spool as it is now.",
++            "description": "The tagged spool as it is now.",
++            "content": {
++              "application/json": {
++                "schema": {
++                  "$ref": "#/components/schemas/Spool"
++                }
++              }
++            }
++          },
++          "default": {
++            "$ref": "#/components/responses/Refused"
++          }
++        }
++      }
++    },
++    "/api/v1/modules/com.github.aux.prusa3d.materials/spools/{id}/tag": {
++      "post": {
++        "operationId": "attach-tag",
++        "summary": "Attach a tag to a spool",
++        "description": "Makes the tag the uuid of a spool in stock and its source reader, so a read of the tag finds it. Its weight, location, notes and history stay. A spool that carries the tag already is answered unchanged. Another spool with the tag is refused with materials/TAG_TAKEN and params.spool_id, whether it is in stock or archived, until the caller sends the request again with previous: archive archives it as consumed, keep leaves it as it is, in stock or archived. Either way it gives the tag up for a new uuid and the source manual. params.spool_id is left out when that spool was removed while the request ran. A reader spool given a new tag gives up its old one, and a read of the old tag no longer finds it. A tag a deleted spool had is free. A tagged spool a printer reads is materials/TAGGED_BY_PRINTER, an archived target materials/SPOOL_ARCHIVED, a holder on a tool materials/SPOOL_ASSIGNED, and a spool that is not there materials/NOT_FOUND. No tag, a previous that is neither, and the uuid of a spool added by hand are materials/SPOOL_INVALID. The host takes operate_resource on the module's instance before this is called.",
++        "parameters": [
++          {
++            "name": "id",
++            "in": "path",
++            "required": true,
++            "description": "The spool's id.",
++            "schema": {
++              "type": "integer",
++              "minimum": 1
++            }
++          }
++        ],
++        "requestBody": {
++          "required": true,
++          "content": {
++            "application/json": {
++              "schema": {
++                "$ref": "#/components/schemas/AttachTagRequest"
++              }
++            }
++          }
++        },
++        "responses": {
++          "200": {
++            "description": "The spool as it is now.",
+             "content": {
+               "application/json": {
+                 "schema": {
+@@ -2692,6 +2834,38 @@
+         }
+       }
+     },
++    "/api/v1/modules/com.github.aux.prusa3d.materials/tags/read": {
++      "post": {
++        "operationId": "read-tag",
++        "summary": "Add the spool a tag reader read, or find it",
++        "description": "Says that a tag reader read a spool off its NFC tag. A tag no spool has makes a new spool of source reader, which counts against max_spools (materials/SHELF_FULL). A tag a spool in stock has finds that spool and answers it with state found: a weight on the read sets the remaining weight of a spool that is on no tool, and is cut to the spool's full weight where it passes it. A spool on a tool keeps its weight, as its printer owns it. consumed_weight_g is used only by a new spool. Two reads of one new tag at once answer one spool, and the read that loses does not write its weight. A tag only an archived spool has changes nothing and is answered with state archived, so the caller decides. A tag a spool deleted earlier had is free. No tag, a weight below zero, a remaining weight above the full weight, and the uuid of a spool added by hand are materials/SPOOL_INVALID. The host takes operate_resource on the module's instance before this is called.",
++        "requestBody": {
++          "required": true,
++          "content": {
++            "application/json": {
++              "schema": {
++                "$ref": "#/components/schemas/TagRead"
++              }
++            }
++          }
++        },
++        "responses": {
++          "200": {
++            "description": "The spool and what the read did with it.",
++            "content": {
++              "application/json": {
++                "schema": {
++                  "$ref": "#/components/schemas/TagReadAnswer"
++                }
++              }
++            }
++          },
++          "default": {
++            "$ref": "#/components/responses/Refused"
++          }
++        }
++      }
++    },
+     "/api/v1/modules/com.github.aux.prusa3d.materials/types": {
+       "get": {
+         "operationId": "list-types",
+diff --git a/extensions/materials/client/package.json b/extensions/materials/client/package.json
+index f2405aea..07dfaa69 100644
+--- a/extensions/materials/client/package.json
++++ b/extensions/materials/client/package.json
+@@ -1,6 +1,6 @@
+ {
+   "name": "materials-client",
+-  "version": "0.2.8",
++  "version": "0.3.0",
+   "description": "A typed client for the routes of module com.github.aux.prusa3d.materials, generated from its OpenAPI fragment. It binds onto a @prusa/connect client.",
+   "type": "module",
+   "sideEffects": false,
+diff --git a/extensions/materials/client/src/generated/module-api.ts b/extensions/materials/client/src/generated/module-api.ts
+index bac25c46..a86d4275 100644
+--- a/extensions/materials/client/src/generated/module-api.ts
++++ b/extensions/materials/client/src/generated/module-api.ts
+@@ -446,8 +446,8 @@ export interface paths {
+         get?: never;
+         put?: never;
+         /**
+-         * Merge a spool into the one a printer read
+-         * @description Says that a spool added by hand and a spool a printer read off its NFC tag are one spool. The printer spool keeps its uuid, its source and its values, and takes the location and the notes of the other where it has none. The spool added by hand leaves stock. Anything but a manual spool into a printer spool of the same material is materials/MERGE_REFUSED, and a manual spool on a tool is materials/SPOOL_ASSIGNED. Either spool archived is materials/SPOOL_ARCHIVED. The host takes operate_resource on the module's instance before this is called.
++         * Merge a spool into the tagged spool it is
++         * @description Says that a spool added by hand and a spool read off its NFC tag are one spool. The tagged spool keeps its uuid, its source and its values, and takes the location and the notes of the other where it has none. The spool added by hand leaves stock. Anything but a manual spool into a tagged spool of the same material is materials/MERGE_REFUSED, and a manual spool on a tool is materials/SPOOL_ASSIGNED. Either spool archived is materials/SPOOL_ARCHIVED. The host takes operate_resource on the module's instance before this is called.
+          */
+         post: operations["merge-spool"];
+         delete?: never;
+@@ -456,6 +456,46 @@ export interface paths {
+         patch?: never;
+         trace?: never;
+     };
++    "/api/v1/modules/com.github.aux.prusa3d.materials/spools/{id}/tag": {
++        parameters: {
++            query?: never;
++            header?: never;
++            path?: never;
++            cookie?: never;
++        };
++        get?: never;
++        put?: never;
++        /**
++         * Attach a tag to a spool
++         * @description Makes the tag the uuid of a spool in stock and its source reader, so a read of the tag finds it. Its weight, location, notes and history stay. A spool that carries the tag already is answered unchanged. Another spool with the tag is refused with materials/TAG_TAKEN and params.spool_id, whether it is in stock or archived, until the caller sends the request again with previous: archive archives it as consumed, keep leaves it as it is, in stock or archived. Either way it gives the tag up for a new uuid and the source manual. params.spool_id is left out when that spool was removed while the request ran. A reader spool given a new tag gives up its old one, and a read of the old tag no longer finds it. A tag a deleted spool had is free. A tagged spool a printer reads is materials/TAGGED_BY_PRINTER, an archived target materials/SPOOL_ARCHIVED, a holder on a tool materials/SPOOL_ASSIGNED, and a spool that is not there materials/NOT_FOUND. No tag, a previous that is neither, and the uuid of a spool added by hand are materials/SPOOL_INVALID. The host takes operate_resource on the module's instance before this is called.
++         */
++        post: operations["attach-tag"];
++        delete?: never;
++        options?: never;
++        head?: never;
++        patch?: never;
++        trace?: never;
++    };
++    "/api/v1/modules/com.github.aux.prusa3d.materials/tags/read": {
++        parameters: {
++            query?: never;
++            header?: never;
++            path?: never;
++            cookie?: never;
++        };
++        get?: never;
++        put?: never;
++        /**
++         * Add the spool a tag reader read, or find it
++         * @description Says that a tag reader read a spool off its NFC tag. A tag no spool has makes a new spool of source reader, which counts against max_spools (materials/SHELF_FULL). A tag a spool in stock has finds that spool and answers it with state found: a weight on the read sets the remaining weight of a spool that is on no tool, and is cut to the spool's full weight where it passes it. A spool on a tool keeps its weight, as its printer owns it. consumed_weight_g is used only by a new spool. Two reads of one new tag at once answer one spool, and the read that loses does not write its weight. A tag only an archived spool has changes nothing and is answered with state archived, so the caller decides. A tag a spool deleted earlier had is free. No tag, a weight below zero, a remaining weight above the full weight, and the uuid of a spool added by hand are materials/SPOOL_INVALID. The host takes operate_resource on the module's instance before this is called.
++         */
++        post: operations["read-tag"];
++        delete?: never;
++        options?: never;
++        head?: never;
++        patch?: never;
++        trace?: never;
++    };
+     "/api/v1/modules/com.github.aux.prusa3d.materials/types": {
+         parameters: {
+             query?: never;
+@@ -490,7 +530,7 @@ export interface components {
+              * @description The module's own code. It is outside the core's registry, so it starts with the module's short name.
+              * @enum {string}
+              */
+-            code: "materials/ACCESS_UNKNOWN" | "materials/BUSY" | "materials/IMPORT_RUNNING" | "materials/INVALID_QUERY" | "materials/LOCATIONS_FULL" | "materials/LOCATION_INVALID" | "materials/LOCATION_TAKEN" | "materials/MATERIAL_INVALID" | "materials/MATERIAL_IN_USE" | "materials/MERGE_REFUSED" | "materials/NOT_FOUND" | "materials/NOT_OPERATOR" | "materials/NOT_REPORTED" | "materials/NO_PRINCIPAL" | "materials/SHELF_FULL" | "materials/SPOOL_ARCHIVED" | "materials/SPOOL_ASSIGNED" | "materials/SPOOL_INVALID" | "materials/SPOOL_ON_ANOTHER_TOOL" | "materials/STORE_FAILED" | "materials/TOOL_REFUSED";
++            code: "materials/ACCESS_UNKNOWN" | "materials/BUSY" | "materials/IMPORT_RUNNING" | "materials/INVALID_QUERY" | "materials/LOCATIONS_FULL" | "materials/LOCATION_INVALID" | "materials/LOCATION_TAKEN" | "materials/MATERIAL_INVALID" | "materials/MATERIAL_IN_USE" | "materials/MERGE_REFUSED" | "materials/NOT_FOUND" | "materials/NOT_OPERATOR" | "materials/NOT_REPORTED" | "materials/NO_PRINCIPAL" | "materials/SHELF_FULL" | "materials/SPOOL_ARCHIVED" | "materials/SPOOL_ASSIGNED" | "materials/SPOOL_INVALID" | "materials/SPOOL_ON_ANOTHER_TOOL" | "materials/STORE_FAILED" | "materials/TAGGED_BY_PRINTER" | "materials/TAG_TAKEN" | "materials/TOOL_REFUSED";
+             /** @description What went wrong, in one English phrase that never varies. */
+             title: string;
+             /** @description What went wrong this time. */
+@@ -763,14 +803,14 @@ export interface components {
+             id: number;
+             /**
+              * Format: uuid
+-             * @description The spool's own identity. A spool a printer reports carries the uuid of its tag.
++             * @description The spool's own identity. A spool a printer or a tag reader read carries the uuid of its tag.
+              */
+             uuid: string;
+             /**
+-             * @description Whether a person added the spool or a printer reported it.
++             * @description Whether a person added the spool, a printer reported it, or a tag reader read it.
+              * @enum {string}
+              */
+-            source: "manual" | "printer";
++            source: "manual" | "printer" | "reader";
+             /** @description The material's uuid. */
+             material_uuid: string;
+             /**
+@@ -1047,11 +1087,11 @@ export interface components {
+              */
+             spool_id?: number;
+         };
+-        /** @description The spool a printer reported that a spool added by hand is. */
++        /** @description The tagged spool that a spool added by hand is. */
+         MergeRequest: {
+             /**
+              * Format: int64
+-             * @description The id of the printer spool.
++             * @description The id of the tagged spool.
+              */
+             into: number;
+         };
+@@ -1103,6 +1143,46 @@ export interface components {
+             /** @description The offset of the next page, absent on the last. */
+             next?: number;
+         };
++        /** @description A spool a tag reader read off its NFC tag. Only tag_uuid is required: the other fields describe the spool when the catalogue does not hold it. */
++        TagRead: {
++            /** @description The uuid of the tag. It is the uuid of the spool. */
++            tag_uuid: string;
++            /** @description The catalogue material's uuid. */
++            material_uuid?: string;
++            /** @description The catalogue package's uuid. */
++            package_uuid?: string;
++            /** @description The material's abbreviation, for a material the catalogue lacks. */
++            abbreviation?: string;
++            /** @description The material's type, for a material the catalogue lacks. */
++            type?: string;
++            /** @description The colour as #rrggbbaa. */
++            color_rgba?: string;
++            /** @description The weight of a full spool. Left out is not said. */
++            full_weight_g?: number;
++            /** @description What is left of it. Left out is not said. It is not above full_weight_g. */
++            remaining_weight_g?: number;
++            /** @description What the tag records as used. A new spool's consumed count starts from it, so a printer that later reports the same grams off the tag does not take them off again. A spool that already has the tag keeps its count. Left out is 0 on a new spool. */
++            consumed_weight_g?: number;
++        };
++        /** @description The spool of a tag read and what the read did with it. */
++        TagReadAnswer: {
++            spool: components["schemas"]["Spool"];
++            /**
++             * @description created is a spool made for a tag no spool had, found a spool in stock that had it, archived an archived spool that has it and is left as it was.
++             * @enum {string}
++             */
++            state: "created" | "found" | "archived";
++        };
++        /** @description The tag to attach to a spool, and what becomes of the spool that has it. */
++        AttachTagRequest: {
++            /** @description The uuid of the tag. */
++            tag_uuid: string;
++            /**
++             * @description What becomes of the other spool that carries the tag: archive archives it as consumed, keep leaves it as it is, in stock or archived. Left out is refused with materials/TAG_TAKEN while another spool has the tag.
++             * @enum {string}
++             */
++            previous?: "archive" | "keep";
++        };
+     };
+     responses: {
+         /** @description The module refused the call. The code says which rule it met. */
+@@ -1870,7 +1950,35 @@ export interface operations {
+             };
+         };
+         responses: {
+-            /** @description The printer spool as it is now. */
++            /** @description The tagged spool as it is now. */
++            200: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["Spool"];
++                };
++            };
++            default: components["responses"]["Refused"];
++        };
++    };
++    "attach-tag": {
++        parameters: {
++            query?: never;
++            header?: never;
++            path: {
++                /** @description The spool's id. */
++                id: number;
++            };
++            cookie?: never;
++        };
++        requestBody: {
++            content: {
++                "application/json": components["schemas"]["AttachTagRequest"];
++            };
++        };
++        responses: {
++            /** @description The spool as it is now. */
+             200: {
+                 headers: {
+                     [name: string]: unknown;
+@@ -1882,6 +1990,31 @@ export interface operations {
+             default: components["responses"]["Refused"];
+         };
+     };
++    "read-tag": {
++        parameters: {
++            query?: never;
++            header?: never;
++            path?: never;
++            cookie?: never;
++        };
++        requestBody: {
++            content: {
++                "application/json": components["schemas"]["TagRead"];
++            };
++        };
++        responses: {
++            /** @description The spool and what the read did with it. */
++            200: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["TagReadAnswer"];
++                };
++            };
++            default: components["responses"]["Refused"];
++        };
++    };
+     "list-types": {
+         parameters: {
+             query?: never;
+diff --git a/extensions/materials/client/src/generated/operations.ts b/extensions/materials/client/src/generated/operations.ts
+index c769c057..0bec5992 100644
+--- a/extensions/materials/client/src/generated/operations.ts
++++ b/extensions/materials/client/src/generated/operations.ts
+@@ -9,6 +9,7 @@ export const operationTable = {
+   "add-reported-spool": { id: "add-reported-spool", method: "POST", path: "/api/v1/modules/com.github.aux.prusa3d.materials/printers/{device}/tools/{tool}/spool", response: "json", anonymous: false },
+   "add-spools": { id: "add-spools", method: "POST", path: "/api/v1/modules/com.github.aux.prusa3d.materials/spools", body: "application/json", response: "json", anonymous: false },
+   "assign-tool": { id: "assign-tool", method: "PUT", path: "/api/v1/modules/com.github.aux.prusa3d.materials/printers/{device}/tools/{tool}", body: "application/json", response: "json", anonymous: false },
++  "attach-tag": { id: "attach-tag", method: "POST", path: "/api/v1/modules/com.github.aux.prusa3d.materials/spools/{id}/tag", body: "application/json", response: "json", anonymous: false },
+   "create-custom-material": { id: "create-custom-material", method: "POST", path: "/api/v1/modules/com.github.aux.prusa3d.materials/custom-materials", body: "application/json", response: "json", anonymous: false },
+   "create-location": { id: "create-location", method: "POST", path: "/api/v1/modules/com.github.aux.prusa3d.materials/locations", body: "application/json", response: "json", anonymous: false },
+   "delete-custom-material": { id: "delete-custom-material", method: "DELETE", path: "/api/v1/modules/com.github.aux.prusa3d.materials/custom-materials/{uuid}", response: "none", anonymous: false },
+@@ -30,6 +31,7 @@ export const operationTable = {
+   "list-types": { id: "list-types", method: "GET", path: "/api/v1/modules/com.github.aux.prusa3d.materials/types", response: "json", anonymous: false },
+   "merge-spool": { id: "merge-spool", method: "POST", path: "/api/v1/modules/com.github.aux.prusa3d.materials/spools/{id}/merge", body: "application/json", response: "json", anonymous: false },
+   "read-catalogue": { id: "read-catalogue", method: "GET", path: "/api/v1/modules/com.github.aux.prusa3d.materials/catalogue", response: "json", anonymous: false },
++  "read-tag": { id: "read-tag", method: "POST", path: "/api/v1/modules/com.github.aux.prusa3d.materials/tags/read", body: "application/json", response: "json", anonymous: false },
+   "rename-location": { id: "rename-location", method: "PATCH", path: "/api/v1/modules/com.github.aux.prusa3d.materials/locations/{id}", body: "application/json", response: "json", anonymous: false },
+   "star-material": { id: "star-material", method: "PUT", path: "/api/v1/modules/com.github.aux.prusa3d.materials/favourites/{uuid}", response: "none", anonymous: false },
+   "unassign-tool": { id: "unassign-tool", method: "DELETE", path: "/api/v1/modules/com.github.aux.prusa3d.materials/printers/{device}/tools/{tool}", response: "none", anonymous: false },
+@@ -77,6 +79,19 @@ export interface Operations {
+     signal?: AbortSignal,
+   ): Promise<operations["assign-tool"]["responses"][200]["content"]["application/json"]>;
+ 
++  /**
++   * POST /api/v1/modules/com.github.aux.prusa3d.materials/spools/{id}/tag
++   *
++   * Attach a tag to a spool
++   */
++  attachTag(
++    request: {
++      path: operations["attach-tag"]["parameters"]["path"];
++      body: NonNullable<operations["attach-tag"]["requestBody"]>["content"]["application/json"];
++    },
++    signal?: AbortSignal,
++  ): Promise<operations["attach-tag"]["responses"][200]["content"]["application/json"]>;
++
+   /**
+    * POST /api/v1/modules/com.github.aux.prusa3d.materials/custom-materials
+    *
+@@ -299,7 +314,7 @@ export interface Operations {
+   /**
+    * POST /api/v1/modules/com.github.aux.prusa3d.materials/spools/{id}/merge
+    *
+-   * Merge a spool into the one a printer read
++   * Merge a spool into the tagged spool it is
+    */
+   mergeSpool(
+     request: {
+@@ -319,6 +334,18 @@ export interface Operations {
+     signal?: AbortSignal,
+   ): Promise<operations["read-catalogue"]["responses"][200]["content"]["application/json"]>;
+ 
++  /**
++   * POST /api/v1/modules/com.github.aux.prusa3d.materials/tags/read
++   *
++   * Add the spool a tag reader read, or find it
++   */
++  readTag(
++    request: {
++      body: NonNullable<operations["read-tag"]["requestBody"]>["content"]["application/json"];
++    },
++    signal?: AbortSignal,
++  ): Promise<operations["read-tag"]["responses"][200]["content"]["application/json"]>;
++
+   /**
+    * PATCH /api/v1/modules/com.github.aux.prusa3d.materials/locations/{id}
+    *
+@@ -401,6 +428,7 @@ export function bindOperations(transport: Transport): Operations {
+     addReportedSpool: (request, signal) => transport.call(operationTable["add-reported-spool"], request, signal),
+     addSpools: (request, signal) => transport.call(operationTable["add-spools"], request, signal),
+     assignTool: (request, signal) => transport.call(operationTable["assign-tool"], request, signal),
++    attachTag: (request, signal) => transport.call(operationTable["attach-tag"], request, signal),
+     createCustomMaterial: (request, signal) => transport.call(operationTable["create-custom-material"], request, signal),
+     createLocation: (request, signal) => transport.call(operationTable["create-location"], request, signal),
+     deleteCustomMaterial: (request, signal) => transport.call(operationTable["delete-custom-material"], request, signal),
+@@ -422,6 +450,7 @@ export function bindOperations(transport: Transport): Operations {
+     listTypes: (request = {}, signal) => transport.call(operationTable["list-types"], request, signal),
+     mergeSpool: (request, signal) => transport.call(operationTable["merge-spool"], request, signal),
+     readCatalogue: (request = {}, signal) => transport.call(operationTable["read-catalogue"], request, signal),
++    readTag: (request, signal) => transport.call(operationTable["read-tag"], request, signal),
+     renameLocation: (request, signal) => transport.call(operationTable["rename-location"], request, signal),
+     starMaterial: (request, signal) => transport.call(operationTable["star-material"], request, signal),
+     unassignTool: (request, signal) => transport.call(operationTable["unassign-tool"], request, signal),
+diff --git a/extensions/materials/internal/opt/read.go b/extensions/materials/internal/opt/read.go
+index 7496ee96..49ad126c 100644
+--- a/extensions/materials/internal/opt/read.go
++++ b/extensions/materials/internal/opt/read.go
+@@ -7,6 +7,7 @@ import (
+ 	"errors"
+ 	"fmt"
+ 	"io"
++	"math"
+ 	"strings"
+ 
+ 	"github.com/google/uuid"
+@@ -76,8 +77,33 @@ type yPackage struct {
+ 	Container  ref      `yaml:"container"`
+ 	GTIN       string   `yaml:"gtin"` // a bare number in the YAML
+ 	NetWeightG *float64 `yaml:"nominal_netto_full_weight"`
+-	DiameterUM *int     `yaml:"filament_diameter"`
+-	LengthMM   *int     `yaml:"nominal_full_length"`
++	// Diameter is millimetres in the current database (1.75), micrometres in
++	// files from before its unit change (1750); see diameterUM.
++	Diameter *float64 `yaml:"filament_diameter"`
++	LengthMM *int     `yaml:"nominal_full_length"`
++}
++
++// legacyDiameterMinUM is the smallest filament_diameter read as micrometres.
++// The database moved diameters from µm to mm (openprinttag-architecture PR
++// #49, scripts/migrate_units_mm.py), and that script uses the same bound: a
++// value below it is millimetres.
++const legacyDiameterMinUM = 100
++
++// diameterUM turns a package's filament_diameter into micrometres: 1.75 (mm)
++// and 1750 (µm, older files) both give 1750. Nil or not positive gives nil.
++func diameterUM(d *float64) *int {
++	if d == nil || !(*d > 0) {
++		return nil
++	}
++
++	um := *d
++	if um < legacyDiameterMinUM {
++		um *= 1000
++	}
++
++	out := int(math.Round(um))
++
++	return &out
+ }
+ 
+ // Read parses the catalogue ZIP. A YAML file that does not parse or has no
+@@ -203,7 +229,7 @@ func (s *Snapshot) add(rest, folder string, b []byte) bool {
+ 			return false
+ 		}
+ 		s.Packages = append(s.Packages, Package{y.UUID, y.Slug, y.Class, y.Material.Slug,
+-			y.Container.Slug, y.GTIN, y.NetWeightG, y.DiameterUM, y.LengthMM})
++			y.Container.Slug, y.GTIN, y.NetWeightG, diameterUM(y.Diameter), y.LengthMM})
+ 	}
+ 	return true
+ }
+diff --git a/extensions/materials/internal/opt/read_test.go b/extensions/materials/internal/opt/read_test.go
+index 6bc01507..2cbcda40 100644
+--- a/extensions/materials/internal/opt/read_test.go
++++ b/extensions/materials/internal/opt/read_test.go
+@@ -186,6 +186,43 @@ func TestReadDropsAColourThatIsNotOne(t *testing.T) {
+ 	}
+ }
+ 
++// The database stores filament_diameter in millimetres since its unit change
++// (ELEGOO PLA reads "filament_diameter: 1.75"); older files hold micrometres.
++// Both land as micrometres. 1.75 used to land as 1.
++func TestDiameterIsMicrometresFromMillimetresOrLegacyMicrometres(t *testing.T) {
++	f := func(v float64) *float64 { return &v }
++	for _, c := range []struct {
++		in   *float64
++		want int
++	}{{f(1.75), 1750}, {f(2.85), 2850}, {f(3), 3000}, {f(1750), 1750}, {f(2850), 2850}} {
++		got := diameterUM(c.in)
++		if got == nil || *got != c.want {
++			t.Fatalf("diameterUM(%v) = %v, want %d", *c.in, got, c.want)
++		}
++	}
++
++	for _, in := range []*float64{nil, f(0), f(-1.75)} {
++		if got := diameterUM(in); got != nil {
++			t.Fatalf("diameterUM(%v) = %d, want nil", in, *got)
++		}
++	}
++}
++
++func TestReadTakesAMillimetreDiameter(t *testing.T) {
++	files := catalogue("openprinttag-database-main")
++	files["openprinttag-database-main/data/material-packages/p/pkg.yaml"] =
++		"uuid: p1\nslug: pkg\nclass: FFF\nmaterial:\n  slug: a\ncontainer:\n  slug: c\nnominal_netto_full_weight: 1000\nfilament_diameter: 1.75\n"
++	r, n := zipOf(t, files)
++	s, err := Read(r, n, DefaultLimits)
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	if len(s.Packages) != 1 || s.Packages[0].DiameterUM == nil || *s.Packages[0].DiameterUM != 1750 {
++		t.Fatalf("%+v", s.Packages)
++	}
++}
++
+ func TestDerivedUUIDsMatchTheSpecExample(t *testing.T) {
+ 	d := "t/data/"
+ 	r, n := zipOf(t, map[string]string{
+diff --git a/extensions/materials/internal/routes/codes.go b/extensions/materials/internal/routes/codes.go
+index c356fc13..9524cae7 100644
+--- a/extensions/materials/internal/routes/codes.go
++++ b/extensions/materials/internal/routes/codes.go
+@@ -183,11 +183,28 @@ var (
+ 	}
+ 
+ 	// MergeRefused reports a merge that is not of a manual spool into a
+-	// printer spool of the same material.
++	// tagged spool of the same material.
+ 	MergeRefused = Code{
+ 		Name:   "materials/MERGE_REFUSED",
+ 		Status: http.StatusUnprocessableEntity,
+-		Title:  "only a spool added by hand merges, into a spool a printer reported of the same material",
++		Title:  "only a spool added by hand merges, into a tagged spool of the same material",
++	}
++
++	// TagTaken reports a tag another spool carries, live or archived.
++	// params.spool_id is that spool, left out when it is gone again. The caller
++	// sends the request again with previous, which says whether it is archived
++	// or kept.
++	TagTaken = Code{
++		Name:   "materials/TAG_TAKEN",
++		Status: http.StatusConflict,
++		Title:  "another spool carries this tag",
++	}
++
++	// TaggedByPrinter reports a tag attached to a spool a printer read.
++	TaggedByPrinter = Code{
++		Name:   "materials/TAGGED_BY_PRINTER",
++		Status: http.StatusConflict,
++		Title:  "a printer-read spool keeps its own tag",
+ 	}
+ 
+ 	// StoreFailed reports a database that could not answer. Nothing the
+@@ -208,7 +225,7 @@ func Codes() []Code {
+ 		InvalidQuery, NotFound, MaterialInvalid, MaterialInUse, SpoolInvalid, ShelfFull, LocationInvalid, LocationTaken,
+ 		LocationsFull,
+ 		ImportRunning, Busy, NoPrincipal, StoreFailed, NotOperator, AccessUnknown, ToolRefused, SpoolOnAnotherTool,
+-		SpoolAssigned, SpoolArchived, NotReported, MergeRefused,
++		SpoolAssigned, SpoolArchived, NotReported, MergeRefused, TagTaken, TaggedByPrinter,
+ 	}
+ 
+ 	sort.Slice(held, func(a, b int) bool { return held[a].Name < held[b].Name })
+@@ -250,6 +267,7 @@ func codeFor(err error, invalid Code) Code {
+ 		{stock.ErrSpoolArchived, SpoolArchived},
+ 		{stock.ErrSpoolOnAnotherTool, SpoolOnAnotherTool},
+ 		{stock.ErrMergeRefused, MergeRefused},
++		{stock.ErrTaggedByPrinter, TaggedByPrinter},
+ 		{importer.ErrRunning, ImportRunning},
+ 		// A request that met the importer a configure replaced: the next one meets the new.
+ 		{importer.ErrClosed, Busy},
+diff --git a/extensions/materials/internal/routes/contract_test.go b/extensions/materials/internal/routes/contract_test.go
+index c2aaa68a..1f80b51c 100644
+--- a/extensions/materials/internal/routes/contract_test.go
++++ b/extensions/materials/internal/routes/contract_test.go
+@@ -255,6 +255,35 @@ func TestEveryRouteAnswersWhatOpenAPISays(t *testing.T) {
+ 	)
+ 	h.sendHeld(t, doc, "/spools/{id}/merge", http.MethodPost, fmt.Sprintf("/spools/%v/merge", added["ids"].([]any)[0]),
+ 		fmt.Sprintf(`{"into":%v}`, read["id"]), http.StatusOK)
++
++	// A spool a tag reader read, and a tag attached to spools added by hand.
++	h.sendHeld(t, doc, "/tags/read", http.MethodPost, "/tags/read",
++		`{"tag_uuid":"tag-2","material_uuid":"m-1","full_weight_g":1000,"remaining_weight_g":640}`, http.StatusOK)
++	h.sendHeld(t, doc, "/tags/read", http.MethodPost, "/tags/read", `{"tag_uuid":"tag-2"}`, http.StatusOK)
++
++	manual := h.sendHeld(t, doc, "/spools", http.MethodPost, "/spools",
++		`{"material_uuid":"m-1","remaining_weight_g":500,"quantity":2}`, http.StatusCreated)["ids"].([]any)
++	attach := func(id any) string { return fmt.Sprintf("/spools/%v/tag", id) }
++
++	h.sendHeld(t, doc, "/spools/{id}/tag", http.MethodPost, attach(manual[0]), `{"tag_uuid":"tag-3"}`, http.StatusOK)
++
++	// The tag the first read made is held: the refusal names its spool.
++	status, refusal := h.send(t, "user:alice", http.MethodPost, attach(manual[1]), `{"tag_uuid":"tag-2"}`)
++	params, _ := refusal["params"].(map[string]any)
++
++	if status != http.StatusConflict || refusal["code"] != routes.TagTaken.Name || params["spool_id"] == nil {
++		t.Fatalf("attaching a held tag answered %d %v", status, refusal)
++	}
++
++	h.sendHeld(
++		t,
++		doc,
++		"/spools/{id}/tag",
++		http.MethodPost,
++		attach(manual[1]),
++		`{"tag_uuid":"tag-2","previous":"archive"}`,
++		http.StatusOK,
++	)
+ 	h.sendHeld(t, doc, "/spools/{id}", http.MethodDelete, "/spools/1", "", http.StatusNoContent)
+ 
+ 	h.sendHeld(t, doc, "/custom-materials/{uuid}", http.MethodDelete, "/custom-materials/"+id, "", http.StatusNoContent)
+diff --git a/extensions/materials/internal/routes/routes.go b/extensions/materials/internal/routes/routes.go
+index af7d235e..8d287ed5 100644
+--- a/extensions/materials/internal/routes/routes.go
++++ b/extensions/materials/internal/routes/routes.go
+@@ -86,6 +86,8 @@ func New(
+ 	mux.HandleFunc("DELETE /printers/{device}/tools/{tool}", acting(s.operating(s.unassign, s.unassignGone)))
+ 	mux.HandleFunc("POST /printers/{device}/tools/{tool}/spool", acting(s.operating(s.addReported, nil)))
+ 	mux.HandleFunc("POST /spools/{id}/merge", acting(s.mergeSpool))
++	mux.HandleFunc("POST /tags/read", acting(s.readTag))
++	mux.HandleFunc("POST /spools/{id}/tag", acting(s.attachTag))
+ 
+ 	// Everything else is this module's own 404, and the path it names is what
+ 	// proves the mount was taken off before the request arrived.
+@@ -464,12 +466,12 @@ func (s *server) deleteSpool(w http.ResponseWriter, r *http.Request, _ string) {
+ 	w.WriteHeader(http.StatusNoContent)
+ }
+ 
+-// mergeRequest names the printer spool a manual spool merges into.
++// mergeRequest names the tagged spool a manual spool merges into.
+ type mergeRequest struct {
+ 	Into int64 `json:"into"`
+ }
+ 
+-// mergeSpool merges a manual spool into the printer spool it is. It changes
++// mergeSpool merges a manual spool into the tagged spool it is. It changes
+ // no printer, so the host's operate_resource on this module is all it takes.
+ func (s *server) mergeSpool(w http.ResponseWriter, r *http.Request, by string) {
+ 	id, ok := pathID(w, r)
+diff --git a/extensions/materials/internal/routes/tags.go b/extensions/materials/internal/routes/tags.go
+new file mode 100644
+index 00000000..279d21a7
+--- /dev/null
++++ b/extensions/materials/internal/routes/tags.go
+@@ -0,0 +1,92 @@
++package routes
++
++import (
++	"errors"
++	"net/http"
++	"time"
++
++	"github.com/prusa3d/materials/internal/stock"
++)
++
++// tagReadRequest is a spool a tag reader read off its NFC tag.
++type tagReadRequest struct {
++	TagUUID          string   `json:"tag_uuid"`
++	MaterialUUID     string   `json:"material_uuid"`
++	PackageUUID      string   `json:"package_uuid"`
++	Abbreviation     string   `json:"abbreviation"`
++	Type             string   `json:"type"`
++	ColorRGBA        string   `json:"color_rgba"`
++	FullWeightG      *float64 `json:"full_weight_g"`
++	RemainingWeightG *float64 `json:"remaining_weight_g"`
++	ConsumedWeightG  *float64 `json:"consumed_weight_g"`
++}
++
++// tagReadAnswer is the spool of a read and what the read did with it.
++type tagReadAnswer struct {
++	Spool stock.Spool     `json:"spool"`
++	State stock.ReadState `json:"state"`
++}
++
++// readTag adds the spool a tag reader read, or finds the one with its tag.
++func (s *server) readTag(w http.ResponseWriter, r *http.Request, by string) {
++	var body tagReadRequest
++	if !decoded(w, r, &body, SpoolInvalid) {
++		return
++	}
++
++	spool, state, err := s.store.ReadTag(r.Context(), by, stock.TagRead{
++		UUID: body.TagUUID, MaterialUUID: body.MaterialUUID, PackageUUID: body.PackageUUID,
++		Abbreviation: body.Abbreviation, Type: body.Type, ColorRGBA: body.ColorRGBA,
++		FullWeightG: body.FullWeightG, RemainingWeightG: body.RemainingWeightG, ConsumedWeightG: body.ConsumedWeightG,
++	}, s.live.Get().MaxSpools)
++	if err != nil {
++		refused(w, r, err, SpoolInvalid)
++
++		return
++	}
++
++	answer(w, http.StatusOK, tagReadAnswer{Spool: spool, State: state})
++}
++
++// attachRequest is the tag to attach to a spool, and what becomes of the spool
++// that has it.
++type attachRequest struct {
++	TagUUID  string         `json:"tag_uuid"`
++	Previous stock.Previous `json:"previous"`
++}
++
++// attachTag makes a tag the identity of a spool. It changes no printer, so the
++// host's operate_resource on this module is all it takes.
++func (s *server) attachTag(w http.ResponseWriter, r *http.Request, _ string) {
++	id, ok := pathID(w, r)
++	if !ok {
++		return
++	}
++
++	var body attachRequest
++	if !decoded(w, r, &body, SpoolInvalid) {
++		return
++	}
++
++	spool, err := s.store.AttachTag(r.Context(), id, body.TagUUID, body.Previous, time.Now())
++
++	if taken, isTaken := errors.AsType[*stock.TagTakenError](err); isTaken {
++		// A holder that is gone again has no id to name.
++		var params map[string]any
++		if taken.SpoolID != 0 {
++			params = map[string]any{"spool_id": taken.SpoolID}
++		}
++
++		refuse(w, TagTaken, err.Error(), params)
++
++		return
++	}
++
++	if err != nil {
++		refused(w, r, err, SpoolInvalid)
++
++		return
++	}
++
++	answer(w, http.StatusOK, spool)
++}
+diff --git a/extensions/materials/internal/routes/tags_test.go b/extensions/materials/internal/routes/tags_test.go
+new file mode 100644
+index 00000000..096128f9
+--- /dev/null
++++ b/extensions/materials/internal/routes/tags_test.go
+@@ -0,0 +1,189 @@
++package routes_test
++
++import (
++	"context"
++	"fmt"
++	"net/http"
++	"testing"
++
++	"github.com/prusa3d/materials/internal/routes"
++	"github.com/prusa3d/materials/internal/settings"
++	"github.com/prusa3d/materials/internal/stock"
++)
++
++func TestTagReadCreatesThenFinds(t *testing.T) {
++	t.Parallel()
++
++	h := newHarness(t, nil)
++	h.seed(t, 0)
++
++	body := `{"tag_uuid":"tag-1","material_uuid":"m-1","full_weight_g":1000,"remaining_weight_g":640}`
++
++	var first map[string]any
++
++	for _, state := range []string{"created", "found"} {
++		status, answer := h.send(t, "user:alice", http.MethodPost, "/tags/read", body)
++		spool, _ := answer["spool"].(map[string]any)
++
++		if status != http.StatusOK || answer["state"] != state || spool["uuid"] != "tag-1" ||
++			spool["source"] != "reader" || spool["remaining_weight_g"] != 640.0 {
++			t.Fatalf("the read answered %d %v, want %s", status, answer, state)
++		}
++
++		if first != nil && spool["id"] != first["id"] {
++			t.Errorf("the second read made spool %v beside %v", spool["id"], first["id"])
++		}
++
++		first = spool
++	}
++}
++
++func TestTagReadTakesTheTagsConsumedWeight(t *testing.T) {
++	t.Parallel()
++
++	h := newHarness(t, nil)
++	h.seed(t, 0)
++
++	// Without a remaining weight, the spool holds what the tag has not used.
++	status, answer := h.send(t, "user:alice", http.MethodPost, "/tags/read",
++		`{"tag_uuid":"tag-1","material_uuid":"m-1","full_weight_g":1000,"consumed_weight_g":360}`)
++	spool, _ := answer["spool"].(map[string]any)
++
++	if status != http.StatusOK || answer["state"] != "created" || spool["remaining_weight_g"] != 640.0 {
++		t.Fatalf("the read answered %d %v", status, answer)
++	}
++}
++
++func TestTagReadRefusesMalformed(t *testing.T) {
++	t.Parallel()
++
++	h := newHarness(t, nil)
++	h.seed(t, 0)
++
++	for name, body := range map[string]string{
++		"no tag":            `{"material_uuid":"m-1"}`,
++		"an unknown field":  `{"tag_uuid":"tag-1","colour":"red"}`,
++		"remaining > full":  `{"tag_uuid":"tag-1","full_weight_g":100,"remaining_weight_g":200}`,
++		"a negative weight": `{"tag_uuid":"tag-1","remaining_weight_g":-1}`,
++		"a negative use":    `{"tag_uuid":"tag-1","consumed_weight_g":-1}`,
++		"not JSON":          `nope`,
++	} {
++		status, answer := h.send(t, "user:alice", http.MethodPost, "/tags/read", body)
++		if status != http.StatusUnprocessableEntity || answer["code"] != routes.SpoolInvalid.Name {
++			t.Errorf("%s answered %d %v", name, status, answer)
++		}
++	}
++}
++
++func TestTagReadPastTheShelfIsFull(t *testing.T) {
++	t.Parallel()
++
++	h := newHarness(t, nil)
++	h.seed(t, 0)
++
++	if err := h.live.Set(settings.Values{MaxSpools: 1}); err != nil {
++		t.Fatal(err)
++	}
++
++	h.send(t, "user:alice", http.MethodPost, "/tags/read", `{"tag_uuid":"tag-1","material_uuid":"m-1"}`)
++
++	status, answer := h.send(
++		t,
++		"user:alice",
++		http.MethodPost,
++		"/tags/read",
++		`{"tag_uuid":"tag-2","material_uuid":"m-1"}`,
++	)
++	if status != http.StatusConflict || answer["code"] != routes.ShelfFull.Name {
++		t.Errorf("a read past max_spools answered %d %v", status, answer)
++	}
++}
++
++func TestAttachTagRoute(t *testing.T) {
++	t.Parallel()
++
++	h := newHarness(t, nil)
++	h.seed(t, 0)
++
++	_, added := h.send(t, "user:alice", http.MethodPost, "/spools",
++		`{"material_uuid":"m-1","remaining_weight_g":500,"quantity":3}`)
++	ids := added["ids"].([]any)
++	plain, target, spare := ids[0].(float64), ids[1].(float64), ids[2].(float64)
++	path := func(id float64) string { return fmt.Sprintf("/spools/%v/tag", id) }
++
++	status, got := h.send(t, "user:alice", http.MethodPost, path(plain), `{"tag_uuid":"tag-1"}`)
++	if status != http.StatusOK || got["id"] != plain || got["uuid"] != "tag-1" || got["source"] != "reader" {
++		t.Fatalf("a plain attach answered %d %v", status, got)
++	}
++
++	// Held by the first spool.
++	status, got = h.send(t, "user:alice", http.MethodPost, path(target), `{"tag_uuid":"tag-1"}`)
++	params, _ := got["params"].(map[string]any)
++
++	if status != http.StatusConflict || got["code"] != routes.TagTaken.Name || params["spool_id"] != plain {
++		t.Fatalf("a held tag answered %d %v", status, got)
++	}
++
++	status, got = h.send(t, "user:alice", http.MethodPost, path(target), `{"tag_uuid":"tag-1","previous":"bogus"}`)
++	if status != http.StatusUnprocessableEntity || got["code"] != routes.SpoolInvalid.Name {
++		t.Errorf("a bogus previous answered %d %v", status, got)
++	}
++
++	status, got = h.send(t, "user:alice", http.MethodPost, path(target), `{"tag_uuid":"tag-1","previous":"archive"}`)
++	if status != http.StatusOK || got["id"] != target || got["uuid"] != "tag-1" {
++		t.Fatalf("the repeat answered %d %v", status, got)
++	}
++
++	holder, _, err := h.store.Spool(context.Background(), int64(plain))
++	if err != nil || holder.ArchivedAt == nil || holder.Source != stock.SourceManual {
++		t.Errorf("the holder is %+v, %v: want archived and manual", holder, err)
++	}
++
++	// A printer's spool keeps its tag.
++	printed, err := h.store.AddReported(
++		context.Background(),
++		"alice",
++		stock.ReportedSpool{UUID: "tag-p", MaterialUUID: "m-1"},
++		10,
++	)
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	status, got = h.send(t, "user:alice", http.MethodPost, path(float64(printed.ID)), `{"tag_uuid":"tag-2"}`)
++	if status != http.StatusConflict || got["code"] != routes.TaggedByPrinter.Name {
++		t.Errorf("a printer target answered %d %v", status, got)
++	}
++
++	status, got = h.send(t, "user:alice", http.MethodPost, path(99), `{"tag_uuid":"tag-2"}`)
++	if status != http.StatusNotFound || got["code"] != routes.NotFound.Name {
++		t.Errorf("an unknown spool answered %d %v", status, got)
++	}
++
++	status, got = h.send(t, "user:alice", http.MethodPost, path(spare), `{"tag_uuid":""}`)
++	if status != http.StatusUnprocessableEntity || got["code"] != routes.SpoolInvalid.Name {
++		t.Errorf("an empty tag answered %d %v", status, got)
++	}
++
++	status, got = h.send(t, "user:alice", http.MethodPost, "/spools/abc/tag", `{"tag_uuid":"tag-2"}`)
++	if status != http.StatusBadRequest || got["code"] != routes.InvalidQuery.Name {
++		t.Errorf("a bad id answered %d %v", status, got)
++	}
++}
++
++func TestTagRoutesNeedAPrincipal(t *testing.T) {
++	t.Parallel()
++
++	h := newHarness(t, nil)
++	h.seed(t, 0)
++
++	for _, step := range []struct{ path, body string }{
++		{"/tags/read", `{"tag_uuid":"tag-1"}`},
++		{"/spools/1/tag", `{"tag_uuid":"tag-1"}`},
++	} {
++		status, got := h.send(t, "", http.MethodPost, step.path, step.body)
++		if status != http.StatusForbidden || got["code"] != routes.NoPrincipal.Name {
++			t.Errorf("%s without a person answered %d %v", step.path, status, got)
++		}
++	}
++}
+diff --git a/extensions/materials/internal/stock/assignments.go b/extensions/materials/internal/stock/assignments.go
+index d54ce43f..f888cda4 100644
+--- a/extensions/materials/internal/stock/assignments.go
++++ b/extensions/materials/internal/stock/assignments.go
+@@ -540,13 +540,14 @@ func (s *Store) unassign(ctx context.Context, deviceID, toolID, more string, arg
+ 	return nil
+ }
+ 
+-// SpoolByUUID answers the id of the live spool read off a tag with that uuid,
+-// and ok false for none.
++// SpoolByUUID answers the id of the live spool registered by a tag with that
++// uuid, and ok false for none.
+ func (s *Store) SpoolByUUID(ctx context.Context, uuid string) (id int64, ok bool, err error) {
+ 	// A manual spool's uuid is the module's own, shown to anyone who reads the
+ 	// stock, so a printer reporting it names no spool.
+-	err = s.db.QueryRowContext(ctx, `SELECT id FROM spools WHERE uuid = $1 AND source = $2 AND deleted_at IS NULL`,
+-		uuid, SourcePrinter).Scan(&id)
++	err = s.db.QueryRowContext(ctx, `SELECT id FROM spools WHERE uuid = $1 AND source IN ($2, $3) AND deleted_at IS NULL`,
++		uuid, SourcePrinter, SourceReader).
++		Scan(&id)
+ 	if errors.Is(err, sql.ErrNoRows) {
+ 		return 0, false, nil
+ 	}
+diff --git a/extensions/materials/internal/stock/assignments_test.go b/extensions/materials/internal/stock/assignments_test.go
+index 19ccd235..1d2e1ae4 100644
+--- a/extensions/materials/internal/stock/assignments_test.go
++++ b/extensions/materials/internal/stock/assignments_test.go
+@@ -435,3 +435,21 @@ func TestAssignedSpoolsReadsThePrintersAskedWithTheirSpools(t *testing.T) {
+ 		})
+ 	}
+ }
++
++func TestSpoolByUUIDFindsReaderSpool(t *testing.T) {
++	for _, engine := range dbtest.Engines(t) {
++		t.Run(string(engine.Name), func(t *testing.T) {
++			s, ctx := newStore(t, engine), context.Background()
++			reader := readerSpool(t, s, "tag-r1")
++
++			if id, ok, err := s.SpoolByUUID(ctx, reader.UUID); err != nil || !ok || id != reader.ID {
++				t.Fatalf("the reader's spool: %d %v %v", id, ok, err)
++			}
++
++			manual := addSpools(t, s, "alice", "m-a", 1, 300)[0]
++			if _, ok, err := s.SpoolByUUID(ctx, manual.UUID); err != nil || ok {
++				t.Fatalf("a manual spool by its uuid: %v %v", ok, err)
++			}
++		})
++	}
++}
+diff --git a/extensions/materials/internal/stock/changes.go b/extensions/materials/internal/stock/changes.go
+index bc147235..4ed586a1 100644
+--- a/extensions/materials/internal/stock/changes.go
++++ b/extensions/materials/internal/stock/changes.go
+@@ -1,5 +1,7 @@
+ package stock
+ 
++import "log/slog"
++
+ // Changes hears what the store committed: an assignment of a tool, and a
+ // spool. It is told after the commit, and must not block or call back into
+ // the store.
+@@ -15,6 +17,16 @@ type Changes interface {
+ // Watch tells c of every change from now on.
+ func (s *Store) Watch(c Changes) { s.changes = c }
+ 
++// Log makes the store tell l what it settles on its own, as a weight it clamps.
++func (s *Store) Log(l *slog.Logger) { s.log = l }
++
++// info tells the logger of something the store settled, when there is one.
++func (s *Store) info(msg string, args ...any) {
++	if s.log != nil {
++		s.log.Info(msg, args...)
++	}
++}
++
+ func (s *Store) toolChanged(deviceID, toolID string) {
+ 	if s.changes != nil {
+ 		s.changes.Tool(deviceID, toolID)
+diff --git a/extensions/materials/internal/stock/consume.go b/extensions/materials/internal/stock/consume.go
+index 096294e0..f1debda4 100644
+--- a/extensions/materials/internal/stock/consume.go
++++ b/extensions/materials/internal/stock/consume.go
+@@ -135,9 +135,9 @@ func takeOff(ctx context.Context, tx *sql.Tx, id int64, mm float64, r Reading) (
+ 	}
+ 
+ 	total := consumed + consume.Grams(mm, density, typ, diameterUM)
+-	// Only a spool read off a tag has a uuid a tag can name: the module mints
++	// Only a tagged spool has a uuid a tag can name: the module mints
+ 	// a manual spool's, and anyone who reads the stock sees it.
+-	if r.TagConsumedG != nil && r.TagUUID == uuid && source == SourcePrinter {
++	if r.TagConsumedG != nil && r.TagUUID == uuid && Tagged(source) {
+ 		total = *r.TagConsumedG
+ 	}
+ 
+diff --git a/extensions/materials/internal/stock/consume_test.go b/extensions/materials/internal/stock/consume_test.go
+index 7ac2d85b..f3a1cbf2 100644
+--- a/extensions/materials/internal/stock/consume_test.go
++++ b/extensions/materials/internal/stock/consume_test.go
+@@ -391,3 +391,28 @@ func TestConsumeCountsOneReadingOnceAcrossWriters(t *testing.T) {
+ 		})
+ 	}
+ }
++
++func TestTakeOffUsesTagGramsForReaderSpool(t *testing.T) {
++	for _, engine := range dbtest.Engines(t) {
++		t.Run(string(engine.Name), func(t *testing.T) {
++			s := listStore(t, engine)
++			sp := taggedOnTool(t, s, 1000)
++
++			if _, err := s.db.ExecContext(context.Background(), `UPDATE spools SET source = $1 WHERE id = $2`,
++				SourceReader, sp.ID); err != nil {
++				t.Fatal(err)
++			}
++
++			used := 300.0
++			consumeAll(t, s, odometerAt(100), odometerAt(1100))
++
++			r := odometerAt(1100)
++			r.TagConsumedG, r.TagUUID = &used, sp.UUID
++			consumeAll(t, s, r)
++
++			if left, total := weights(t, s, sp.ID); left != 700 || total != 300 {
++				t.Errorf("a reader spool's tag read: %v g left, %v g used", left, total)
++			}
++		})
++	}
++}
+diff --git a/extensions/materials/internal/stock/reported.go b/extensions/materials/internal/stock/reported.go
+index 3373fe04..c3aa7080 100644
+--- a/extensions/materials/internal/stock/reported.go
++++ b/extensions/materials/internal/stock/reported.go
+@@ -49,7 +49,7 @@ func (s *Store) AddReported(ctx context.Context, principal string, r ReportedSpo
+ 		Scan(&id, &gone, &source)
+ 
+ 	switch {
+-	case err == nil && source != SourcePrinter:
++	case err == nil && !Tagged(source):
+ 		// A manual spool's uuid is the module's own: no tag carries it.
+ 		return Spool{}, ErrInvalid
+ 	case err == nil && !gone:
+@@ -126,12 +126,13 @@ func reportedPackage(ctx context.Context, tx *sql.Tx, r ReportedSpool, sp *Spool
+ 	return nil
+ }
+ 
+-// insertReported writes a new spool of what a printer reported.
+-func (s *Store) insertReported(ctx context.Context, tx *sql.Tx, principal string, r ReportedSpool, limit int,
+-) (int64, error) {
+-	now := time.Now().UTC()
++// tagged builds the spool a tag describes, from source, before it is
++// written: the catalogue's fields for a material it holds, else what the
++// tag reports as a copy. AddReported and ReadTag both build theirs here, so
++// the two cannot drift.
++func tagged(ctx context.Context, tx *sql.Tx, principal, source string, now time.Time, r ReportedSpool) (Spool, error) {
+ 	sp := Spool{
+-		UUID: r.UUID, Source: SourcePrinter, MaterialUUID: r.MaterialUUID, MaterialSource: "catalogue",
++		UUID: r.UUID, Source: source, MaterialUUID: r.MaterialUUID, MaterialSource: "catalogue",
+ 		FullWeightG: r.FullWeightG, Condition: "new", CreatedBy: principal, CreatedAt: now, UpdatedAt: now,
+ 	}
+ 
+@@ -156,11 +157,22 @@ func (s *Store) insertReported(ctx context.Context, tx *sql.Tx, principal string
+ 	}
+ 
+ 	if err != nil {
+-		return 0, err
++		return Spool{}, err
+ 	}
+ 
+ 	sp.ColorRGBA = cmp.Or(r.ColorRGBA, sp.ColorRGBA)
+ 
++	return sp, nil
++}
++
++// insertReported writes a new spool of what a printer reported.
++func (s *Store) insertReported(ctx context.Context, tx *sql.Tx, principal string, r ReportedSpool, limit int,
++) (int64, error) {
++	sp, err := tagged(ctx, tx, principal, SourcePrinter, time.Now().UTC(), r)
++	if err != nil {
++		return 0, err
++	}
++
+ 	if err = countLive(ctx, tx, 1, limit); err != nil {
+ 		return 0, err
+ 	}
+diff --git a/extensions/materials/internal/stock/schema_test.go b/extensions/materials/internal/stock/schema_test.go
+index 5a99fcd5..9313c674 100644
+--- a/extensions/materials/internal/stock/schema_test.go
++++ b/extensions/materials/internal/stock/schema_test.go
+@@ -2,7 +2,9 @@ package stock
+ 
+ import (
+ 	"context"
++	"database/sql"
+ 	"io/fs"
++	"slices"
+ 	"strings"
+ 	"testing"
+ 	"testing/fstest"
+@@ -13,6 +15,7 @@ import (
+ 	"github.com/prusa3d/materials/internal/dbtest"
+ 
+ 	"github.com/prusa3d/prusa-connect/sdk/moduledb"
++	"github.com/prusa3d/prusa-connect/sdk/wirerpc"
+ )
+ 
+ func TestTheSchemaAppliesOnEachEngine(t *testing.T) {
+@@ -177,3 +180,131 @@ func TestMigrationGivesExistingSpoolsAUUID(t *testing.T) {
+ 		})
+ 	}
+ }
++
++// migrateTo opens a database with the migrations up to and including last,
++// the way a release before the next one left it.
++func migrateTo(t *testing.T, grant wirerpc.DatabaseGrant, last string) *sql.DB {
++	t.Helper()
++
++	all, upTo := dbtest.Schema().Migrations, fstest.MapFS{}
++
++	for _, dir := range []string{"migrations/sqlite", "migrations/postgres"} {
++		files, err := fs.ReadDir(all, dir)
++		if err != nil {
++			t.Fatal(err)
++		}
++
++		for _, f := range files {
++			if f.Name()[:len(last)] > last {
++				continue
++			}
++
++			body, readErr := fs.ReadFile(all, dir+"/"+f.Name())
++			if readErr != nil {
++				t.Fatal(readErr)
++			}
++
++			upTo[dir+"/"+f.Name()] = &fstest.MapFile{Data: body}
++		}
++	}
++
++	db, _, err := moduledb.Open(context.Background(), grant, moduledb.Schema{Migrations: upTo})
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	return db
++}
++
++func TestSourceMigrationKeepsRowsAndAssignments(t *testing.T) {
++	for _, engine := range dbtest.Engines(t) {
++		t.Run(string(engine.Name), func(t *testing.T) {
++			grant := engine.Grant(t)
++			old := migrateTo(t, grant, "20261102T080000")
++			now := New(old, engine.Name).at(time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC))
++
++			type row struct {
++				ID        int64
++				UUID      string
++				Source    string
++				Remaining float64
++			}
++
++			var want []row
++
++			for _, seed := range []row{
++				{UUID: "manual-1", Source: "manual", Remaining: 700},
++				{UUID: "manual-2", Source: "manual", Remaining: 250.5},
++				{UUID: "tag-1", Source: "printer", Remaining: 880},
++			} {
++				if err := old.QueryRow(
++					`INSERT INTO spools (material_uuid, material_source, remaining_weight_g, created_at, updated_at, uuid, source)
++					VALUES ('m1', 'catalogue', $1, $2, $2, $3, $4) RETURNING id`,
++					seed.Remaining,
++					now,
++					seed.UUID,
++					seed.Source,
++				).Scan(&seed.ID); err != nil {
++					t.Fatal(err)
++				}
++
++				want = append(want, seed)
++			}
++
++			if _, err := old.Exec(
++				`INSERT INTO assignments (device_id, tool_id, spool_id, assigned_by, updated_at)
++				VALUES ('dev1', '0', $1, 'printer', $2)`, want[2].ID, now); err != nil {
++				t.Fatal(err)
++			}
++
++			if err := old.Close(); err != nil {
++				t.Fatal(err)
++			}
++
++			db := dbtest.Open(t, grant)
++
++			rows, err := db.Query(`SELECT id, uuid, source, remaining_weight_g FROM spools ORDER BY id`)
++			if err != nil {
++				t.Fatal(err)
++			}
++
++			defer rows.Close()
++
++			var got []row
++
++			for rows.Next() {
++				var r row
++				if err = rows.Scan(&r.ID, &r.UUID, &r.Source, &r.Remaining); err != nil {
++					t.Fatal(err)
++				}
++
++				got = append(got, r)
++			}
++
++			if err = rows.Err(); err != nil {
++				t.Fatal(err)
++			}
++
++			if !slices.Equal(got, want) {
++				t.Fatalf("spools = %+v, want %+v", got, want)
++			}
++
++			var held int64
++			if err = db.QueryRow(`SELECT spool_id FROM assignments WHERE device_id = 'dev1' AND tool_id = '0'`).
++				Scan(&held); err != nil || held != want[2].ID {
++				t.Fatalf("the tool holds spool %d (%v), want %d", held, err, want[2].ID)
++			}
++
++			insert := `INSERT INTO spools (material_uuid, material_source, remaining_weight_g, created_at, updated_at, uuid, source)
++				VALUES ('m1', 'catalogue', 1, $1, $1, $2, $3)`
++
++			if _, err = db.Exec(insert, now, "tag-2", "reader"); err != nil {
++				t.Fatalf("a reader spool: %v", err)
++			}
++
++			if _, err = db.Exec(insert, now, "tag-3", "bogus"); err == nil {
++				t.Fatal("a spool of an unknown source was accepted")
++			}
++		})
++	}
++}
+diff --git a/extensions/materials/internal/stock/spools.go b/extensions/materials/internal/stock/spools.go
+index 3d932198..78984c85 100644
+--- a/extensions/materials/internal/stock/spools.go
++++ b/extensions/materials/internal/stock/spools.go
+@@ -17,8 +17,14 @@ import (
+ const (
+ 	SourceManual  = "manual"
+ 	SourcePrinter = "printer"
++	SourceReader  = "reader"
+ )
+ 
++// Tagged is true for a source that registers a spool by the uuid of its tag.
++func Tagged(source string) bool {
++	return source == SourcePrinter || source == SourceReader
++}
++
+ // SpoolDraft is what the person types when adding spools.
+ type SpoolDraft struct {
+ 	MaterialUUID     string   `json:"material_uuid"`
+@@ -330,10 +336,10 @@ func (s *Store) spool(ctx context.Context, q interface {
+ }
+ 
+ // ErrMergeRefused refuses a merge that is not of a manual spool into a
+-// printer spool of the same material.
+-var ErrMergeRefused = errors.New("only a manual spool merges, into a printer spool of the same material")
++// tagged spool of the same material.
++var ErrMergeRefused = errors.New("only a manual spool merges, into a tagged spool of the same material")
+ 
+-// MergeSpool merges the manual spool from into the printer spool into, as
++// MergeSpool merges the manual spool from into the tagged spool into, as
+ // one physical spool. into keeps its uuid, its source and its values. It
+ // takes the location and the notes of from where it has none, and from
+ // leaves stock. ErrSpoolAssigned when from is on a tool, ErrSpoolArchived
+@@ -365,7 +371,7 @@ func (s *Store) MergeSpool(ctx context.Context, from, into int64, now time.Time)
+ 		return Spool{}, ErrSpoolArchived
+ 	}
+ 
+-	if manual.Source != SourceManual || nfc.Source != SourcePrinter || manual.MaterialUUID != nfc.MaterialUUID {
++	if manual.Source != SourceManual || !Tagged(nfc.Source) || manual.MaterialUUID != nfc.MaterialUUID {
+ 		return Spool{}, ErrMergeRefused
+ 	}
+ 
+@@ -387,7 +393,7 @@ func (s *Store) MergeSpool(ctx context.Context, from, into int64, now time.Time)
+ 
+ 	if _, err = tx.ExecContext(ctx, `UPDATE spools SET location_id = $2, notes = $3, updated_at = $4 WHERE id = $1`,
+ 		into, nfc.LocationID, nfc.Notes, s.at(nfc.UpdatedAt)); err != nil {
+-		return Spool{}, fmt.Errorf("merge into the printer spool: %w", err)
++		return Spool{}, fmt.Errorf("merge into the tagged spool: %w", err)
+ 	}
+ 
+ 	if err = tx.Commit(); err != nil {
+diff --git a/extensions/materials/internal/stock/spools_test.go b/extensions/materials/internal/stock/spools_test.go
+index cc5d41b5..f8777203 100644
+--- a/extensions/materials/internal/stock/spools_test.go
++++ b/extensions/materials/internal/stock/spools_test.go
+@@ -605,3 +605,79 @@ func TestAReportedSpoolTakesItsPackagesWeight(t *testing.T) {
+ 		})
+ 	}
+ }
++
++// readerSpool adds a spool a tag reader registered under tag.
++func readerSpool(t *testing.T, s *Store, tag string) Spool {
++	t.Helper()
++
++	sp, err := s.AddReported(context.Background(), "alice",
++		ReportedSpool{UUID: tag, MaterialUUID: "m-a", Abbreviation: "PLA", FullWeightG: new(1000.0)}, 10)
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	if _, err = s.db.ExecContext(context.Background(), `UPDATE spools SET source = $1 WHERE id = $2`,
++		SourceReader, sp.ID); err != nil {
++		t.Fatal(err)
++	}
++
++	sp.Source = SourceReader
++
++	return sp
++}
++
++func TestTaggedSources(t *testing.T) {
++	for source, want := range map[string]bool{
++		SourcePrinter: true,
++		SourceReader:  true,
++		SourceManual:  false,
++		"":            false,
++	} {
++		if got := Tagged(source); got != want {
++			t.Errorf("Tagged(%q) = %v, want %v", source, got, want)
++		}
++	}
++}
++
++func TestPrinterReadOfReaderSpoolIsTheSameSpool(t *testing.T) {
++	for _, engine := range dbtest.Engines(t) {
++		t.Run(string(engine.Name), func(t *testing.T) {
++			s, ctx := newStore(t, engine), context.Background()
++			reader := readerSpool(t, s, "tag-r1")
++
++			got, err := s.AddReported(ctx, "alice",
++				ReportedSpool{UUID: reader.UUID, MaterialUUID: "m-a", Abbreviation: "PLA"}, 10)
++			if err != nil || got.ID != reader.ID || got.Source != SourceReader {
++				t.Fatalf("a printer read of the reader's spool answered %+v (%v)", got, err)
++			}
++
++			if page, pageErr := s.Spools(ctx, "m-a", 0, 0); pageErr != nil || page.Total != 1 {
++				t.Fatalf("the read left %+v (%v)", page, pageErr)
++			}
++		})
++	}
++}
++
++func TestMergeManualIntoReaderSpool(t *testing.T) {
++	for _, engine := range dbtest.Engines(t) {
++		t.Run(string(engine.Name), func(t *testing.T) {
++			s, ctx := newStore(t, engine), context.Background()
++			reader := readerSpool(t, s, "tag-r1")
++			manual := addSpools(t, s, "alice", "m-a", 2, 300)
++
++			merged, err := s.MergeSpool(ctx, manual[0].ID, reader.ID, t0)
++			if err != nil || merged.ID != reader.ID || merged.Source != SourceReader {
++				t.Fatalf("%+v %v", merged, err)
++			}
++
++			if _, err = s.MergeSpool(ctx, manual[1].ID, manual[0].ID, t0); !errors.Is(err, ErrNotFound) {
++				t.Fatalf("a merge into the deleted manual spool: %v", err)
++			}
++
++			other := addSpools(t, s, "alice", "m-a", 1, 300)[0]
++			if _, err = s.MergeSpool(ctx, manual[1].ID, other.ID, t0); !errors.Is(err, ErrMergeRefused) {
++				t.Fatalf("a merge into a manual spool: %v", err)
++			}
++		})
++	}
++}
+diff --git a/extensions/materials/internal/stock/store.go b/extensions/materials/internal/stock/store.go
+index 7e1d0393..eb4fe788 100644
+--- a/extensions/materials/internal/stock/store.go
++++ b/extensions/materials/internal/stock/store.go
+@@ -6,6 +6,7 @@ import (
+ 	"database/sql"
+ 	"errors"
+ 	"fmt"
++	"log/slog"
+ 	"time"
+ 
+ 	"github.com/lib/pq"
+@@ -26,6 +27,8 @@ type Store struct {
+ 	betweenBatches func()
+ 	// changes hears every committed change, nil for nobody.
+ 	changes Changes
++	// log hears what the store settles on its own, nil for nobody.
++	log *slog.Logger
+ }
+ 
+ // New wraps an open, migrated database.
+diff --git a/extensions/materials/internal/stock/tags.go b/extensions/materials/internal/stock/tags.go
+new file mode 100644
+index 00000000..5e020288
+--- /dev/null
++++ b/extensions/materials/internal/stock/tags.go
+@@ -0,0 +1,415 @@
++package stock
++
++import (
++	"context"
++	"database/sql"
++	"errors"
++	"fmt"
++	"time"
++
++	"github.com/google/uuid"
++)
++
++// TagRead is a spool a tag reader read off its NFC tag.
++type TagRead struct {
++	// UUID is the uuid of the tag, the key of the spool.
++	UUID string
++	// MaterialUUID names the catalogue material. The other fields describe the
++	// spool when the catalogue does not hold it.
++	MaterialUUID, PackageUUID, Abbreviation, Type, ColorRGBA string
++	// FullWeightG is the weight of a full spool, RemainingWeightG what is left
++	// of it. Each is nil when the tag does not say.
++	FullWeightG, RemainingWeightG *float64
++	// ConsumedWeightG is what the tag records as used. A new spool's count
++	// starts from it, so a printer that later reports the same grams off the
++	// tag does not take them off again. Nil when the tag does not say.
++	ConsumedWeightG *float64
++}
++
++// ReadState says what ReadTag did with a tag.
++type ReadState string
++
++// The states ReadTag answers.
++const (
++	// ReadCreated is a spool made for a tag no spool had.
++	ReadCreated ReadState = "created"
++	// ReadFound is a spool in stock that already had the tag.
++	ReadFound ReadState = "found"
++	// ReadArchived is an archived spool that has the tag. ReadTag changes
++	// nothing, as the tag may have moved to a new spool. The caller decides.
++	ReadArchived ReadState = "archived"
++)
++
++// ReadTag adds the spool a reader read, or finds the one that has its tag, and
++// answers it with what it did. A new spool has source reader and counts
++// against limit, which ErrFull refuses. A spool in stock keeps its source, so a
++// tag a printer reported first stays a printer's spool. A weight on the read
++// sets the remaining weight of a spool on no tool, as the printer owns the
++// weight of one on a tool, and a weight above the spool's stored full weight
++// is cut to it. A consumed weight is used only by a new spool. A spool deleted
++// earlier frees its tag, so a new spool takes it. Two reads of one new tag at
++// once answer one spool: the read that loses finds the winner's spool and does
++// not write its own weight. ErrInvalid for no uuid, a bad weight, and a tag of
++// a spool added by hand.
++func (s *Store) ReadTag(ctx context.Context, principal string, r TagRead, limit int) (Spool, ReadState, error) {
++	if r.UUID == "" || (r.FullWeightG != nil && badWeight(*r.FullWeightG)) ||
++		(r.RemainingWeightG != nil && badWeight(*r.RemainingWeightG)) ||
++		(r.ConsumedWeightG != nil && badWeight(*r.ConsumedWeightG)) ||
++		(r.FullWeightG != nil && r.RemainingWeightG != nil && *r.RemainingWeightG > *r.FullWeightG) {
++		return Spool{}, "", ErrInvalid
++	}
++
++	tx, err := s.db.BeginTx(ctx, nil)
++	if err != nil {
++		return Spool{}, "", fmt.Errorf("begin: %w", err)
++	}
++
++	defer func() { _ = tx.Rollback() }()
++
++	var (
++		id             int64
++		gone, archived bool
++		source         string
++		state          = ReadFound
++		held           = true
++		written        bool
++		weightOnly     bool
++		full           sql.NullFloat64
++	)
++
++	err = tx.QueryRowContext(ctx, `SELECT id, deleted_at IS NOT NULL, archived_at IS NOT NULL, source, full_weight_g
++		FROM spools WHERE uuid = $1`, r.UUID).Scan(&id, &gone, &archived, &source, &full)
++
++	switch {
++	case errors.Is(err, sql.ErrNoRows):
++		held, err = false, nil
++	case err != nil:
++	case !Tagged(source):
++		// A manual spool's uuid is the module's own: no tag carries it.
++		return Spool{}, "", ErrInvalid
++	case gone:
++		// The tag is free once the deleted spool gives its uuid up.
++		held = false
++		_, err = tx.ExecContext(ctx, `UPDATE spools SET uuid = $2 WHERE id = $1`, id, uuid.NewString())
++	case archived:
++		state = ReadArchived
++	case r.RemainingWeightG != nil:
++		written, weightOnly, err = s.writeReadWeight(ctx, tx, id, *r.RemainingWeightG, full)
++	}
++
++	if err == nil && !held {
++		state, written = ReadCreated, true
++		id, err = s.insertRead(ctx, tx, principal, r, limit)
++	}
++
++	if unique(err) {
++		// Another read of the same tag got there first.
++		_ = tx.Rollback()
++
++		if err = s.db.QueryRowContext(ctx, `SELECT id FROM spools WHERE uuid = $1`, r.UUID).Scan(&id); err != nil {
++			return Spool{}, "", fmt.Errorf("find the read spool: %w", err)
++		}
++
++		sp, findErr := s.spool(ctx, s.db, id)
++
++		return sp, ReadFound, findErr
++	}
++
++	if err != nil {
++		return Spool{}, "", fmt.Errorf("read the tag: %w", err)
++	}
++
++	sp, err := s.spool(ctx, tx, id)
++	if err != nil {
++		return Spool{}, "", err
++	}
++
++	if err = tx.Commit(); err != nil {
++		return Spool{}, "", fmt.Errorf("commit: %w", err)
++	}
++
++	if written {
++		s.spoolChanged(weightOnly, sp.ID)
++	}
++
++	return sp, state, nil
++}
++
++// writeReadWeight sets the remaining weight a tag read, cut to the spool's
++// stored full weight when it is above, as a scale reads a little high. The cut
++// is logged when it was written.
++func (s *Store) writeReadWeight(
++	ctx context.Context,
++	tx *sql.Tx,
++	id int64,
++	read float64,
++	full sql.NullFloat64,
++) (written, weightOnly bool, err error) {
++	remaining := read
++	if full.Valid && full.Float64 < remaining {
++		remaining = full.Float64
++	}
++
++	written, weightOnly, err = s.setTagWeight(ctx, tx, id, remaining)
++	if err == nil && written && remaining != read {
++		s.info("clamped a read weight to the spool's full weight", "spool", id, "read_g", read, "full_g", remaining)
++	}
++
++	return written, weightOnly, err
++}
++
++// setTagWeight sets the remaining weight of a spool that is on no tool, and
++// says whether it did. Only the weight changes.
++func (s *Store) setTagWeight(
++	ctx context.Context,
++	tx *sql.Tx,
++	id int64,
++	remaining float64,
++) (written, weightOnly bool, err error) {
++	if err = refuseAssigned(ctx, tx, id); errors.Is(err, ErrSpoolAssigned) {
++		return false, false, nil
++	}
++
++	if err != nil {
++		return false, false, err
++	}
++
++	if _, err = tx.ExecContext(ctx, `UPDATE spools SET remaining_weight_g = $2, updated_at = $3 WHERE id = $1`,
++		id, remaining, s.at(time.Now().UTC())); err != nil {
++		return false, false, fmt.Errorf("set the weight: %w", err)
++	}
++
++	return true, true, nil
++}
++
++// insertRead writes a new spool of what a reader read.
++func (s *Store) insertRead(ctx context.Context, tx *sql.Tx, principal string, r TagRead, limit int) (int64, error) {
++	sp, err := tagged(ctx, tx, principal, SourceReader, time.Now().UTC(), ReportedSpool{
++		UUID: r.UUID, MaterialUUID: r.MaterialUUID, Abbreviation: r.Abbreviation, Type: r.Type,
++		ColorRGBA: r.ColorRGBA, PackageUUID: r.PackageUUID, FullWeightG: r.FullWeightG, ConsumedG: r.ConsumedWeightG,
++	})
++	if err != nil {
++		return 0, err
++	}
++
++	if r.RemainingWeightG != nil {
++		sp.RemainingWeightG = *r.RemainingWeightG
++	}
++
++	if err = countLive(ctx, tx, 1, limit); err != nil {
++		return 0, err
++	}
++
++	if err = s.insertSpool(ctx, tx, &sp); err != nil || r.ConsumedWeightG == nil {
++		return sp.ID, err
++	}
++
++	// The same guard as insertReported: what the tag says was used is where
++	// the spool's count starts, so a printer reading the tag later does not
++	// charge it again.
++	if _, err = tx.ExecContext(ctx, `UPDATE spools SET consumed_weight_g = $1 WHERE id = $2`,
++		max(0, *r.ConsumedWeightG), sp.ID); err != nil {
++		return 0, fmt.Errorf("keep the tag's consumed weight: %w", err)
++	}
++
++	return sp.ID, nil
++}
++
++// Previous says what becomes of the spool a tag moves away from.
++type Previous string
++
++// The answers AttachTag takes.
++const (
++	// PreviousUnset is no answer yet.
++	PreviousUnset Previous = ""
++	// PreviousArchive archives the spool the tag leaves, as consumed.
++	PreviousArchive Previous = "archive"
++	// PreviousKeep leaves the spool the tag leaves in stock, without a tag.
++	PreviousKeep Previous = "keep"
++)
++
++// ErrTaggedByPrinter refuses a tag for a spool a printer reads.
++var ErrTaggedByPrinter = errors.New("a printer-read spool keeps the tag its printer reads")
++
++// TagTakenError says another spool carries the tag, in stock or archived. The
++// caller must say what becomes of that spool.
++type TagTakenError struct{ SpoolID int64 }
++
++func (e *TagTakenError) Error() string {
++	if e.SpoolID == 0 {
++		return "another spool took the tag"
++	}
++
++	return fmt.Sprintf("spool %d carries the tag", e.SpoolID)
++}
++
++// AttachTag makes tagUUID the uuid of a spool in stock and a reader spool, so a
++// read of the tag finds it. Its weight, location, notes and history stay. A
++// spool that carries the tag already is answered unchanged. Another spool in
++// stock with the tag is told by *TagTakenError until previous says whether it is
++// archived as consumed or kept, and either way it gives the tag up for a new
++// uuid and the source manual. A deleted spool frees the tag. ErrNotFound for a
++// spool missing or deleted, ErrSpoolArchived, ErrTaggedByPrinter for a spool a
++// printer reads, ErrSpoolAssigned when the other spool is on a tool, and
++// ErrInvalid for no tag or the uuid of a spool added by hand.
++func (s *Store) AttachTag(
++	ctx context.Context,
++	spoolID int64,
++	tagUUID string,
++	previous Previous,
++	now time.Time,
++) (Spool, error) {
++	if tagUUID == "" || (previous != PreviousUnset && previous != PreviousArchive && previous != PreviousKeep) {
++		return Spool{}, ErrInvalid
++	}
++
++	tx, err := s.db.BeginTx(ctx, nil)
++	if err != nil {
++		return Spool{}, fmt.Errorf("begin: %w", err)
++	}
++
++	defer func() { _ = tx.Rollback() }()
++
++	var (
++		source         string
++		current        string
++		gone, archived bool
++	)
++
++	err = tx.QueryRowContext(ctx, `SELECT uuid, source, deleted_at IS NOT NULL, archived_at IS NOT NULL
++		FROM spools WHERE id = $1`, spoolID).Scan(&current, &source, &gone, &archived)
++
++	switch {
++	case errors.Is(err, sql.ErrNoRows):
++		return Spool{}, ErrNotFound
++	case err != nil:
++		return Spool{}, fmt.Errorf("find the spool: %w", err)
++	case gone:
++		return Spool{}, ErrNotFound
++	case archived:
++		return Spool{}, ErrSpoolArchived
++	case source == SourcePrinter:
++		return Spool{}, ErrTaggedByPrinter
++	case current == tagUUID && source == SourceManual:
++		// A manual spool's uuid is the module's own: no tag carries it.
++		return Spool{}, ErrInvalid
++	case current == tagUUID:
++		return s.spool(ctx, tx, spoolID)
++	}
++
++	holder, err := s.releaseTag(ctx, tx, tagUUID, previous, now)
++	if err != nil {
++		return Spool{}, err
++	}
++
++	if _, err = tx.ExecContext(ctx, `UPDATE spools SET uuid = $2, source = $3, updated_at = $4 WHERE id = $1`,
++		spoolID, tagUUID, SourceReader, s.at(now)); err != nil {
++		if unique(err) {
++			// Another attach of the same tag got there first.
++			_ = tx.Rollback()
++
++			return Spool{}, s.taken(ctx, tagUUID)
++		}
++
++		return Spool{}, fmt.Errorf("attach the tag: %w", err)
++	}
++
++	sp, err := s.spool(ctx, tx, spoolID)
++	if err != nil {
++		return Spool{}, err
++	}
++
++	if err = tx.Commit(); err != nil {
++		return Spool{}, fmt.Errorf("commit: %w", err)
++	}
++
++	s.spoolChanged(false, spoolID)
++
++	if holder != 0 {
++		s.spoolChanged(false, holder)
++	}
++
++	return sp, nil
++}
++
++// releaseTag frees tagUUID from the spool that carries it and answers that
++// spool's id, 0 for none. It writes nothing when it refuses.
++func (s *Store) releaseTag(
++	ctx context.Context,
++	tx *sql.Tx,
++	tagUUID string,
++	previous Previous,
++	now time.Time,
++) (int64, error) {
++	var (
++		id             int64
++		source         string
++		gone, archived bool
++	)
++
++	err := tx.QueryRowContext(ctx, `SELECT id, source, deleted_at IS NOT NULL, archived_at IS NOT NULL
++		FROM spools WHERE uuid = $1`, tagUUID).Scan(&id, &source, &gone, &archived)
++
++	switch {
++	case errors.Is(err, sql.ErrNoRows):
++		return 0, nil
++	case err != nil:
++		return 0, fmt.Errorf("find the spool with the tag: %w", err)
++	case gone:
++		// The tag is free once the deleted spool gives its uuid up.
++		if _, err = tx.ExecContext(ctx, `UPDATE spools SET uuid = $2 WHERE id = $1`, id, uuid.NewString()); err != nil {
++			return 0, fmt.Errorf("free the deleted spool's tag: %w", err)
++		}
++
++		return 0, nil
++	case !Tagged(source):
++		// A manual spool's uuid is the module's own: no tag carries it.
++		return 0, ErrInvalid
++	}
++
++	if err = refuseAssigned(ctx, tx, id); err != nil {
++		return 0, err
++	}
++
++	switch previous {
++	case PreviousArchive:
++		if !archived {
++			if _, err = tx.ExecContext(
++				ctx,
++				`UPDATE spools SET archived_at = $2, archive_reason = 'consumed' WHERE id = $1`,
++				id,
++				s.at(now),
++			); err != nil {
++				return 0, fmt.Errorf("archive the spool the tag left: %w", err)
++			}
++		}
++	case PreviousKeep:
++	case PreviousUnset:
++		// AttachTag has refused every other value.
++		return 0, &TagTakenError{SpoolID: id}
++	}
++
++	if _, err = tx.ExecContext(ctx, `UPDATE spools SET uuid = $2, source = $3, updated_at = $4 WHERE id = $1`,
++		id, uuid.NewString(), SourceManual, s.at(now)); err != nil {
++		return 0, fmt.Errorf("free the tag of the spool it left: %w", err)
++	}
++
++	return id, nil
++}
++
++// taken answers the *TagTakenError for the spool that carries tagUUID now, with
++// SpoolID 0 when that spool is gone again.
++func (s *Store) taken(ctx context.Context, tagUUID string) error {
++	var id int64
++
++	if err := s.db.QueryRowContext(ctx, `SELECT id FROM spools WHERE uuid = $1`, tagUUID).Scan(&id); err != nil {
++		if errors.Is(err, sql.ErrNoRows) {
++			// The winner is gone again: the tag was taken, and no spool has it now.
++			return &TagTakenError{}
++		}
++
++		return fmt.Errorf("find the spool that took the tag: %w", err)
++	}
++
++	return &TagTakenError{SpoolID: id}
++}
+diff --git a/extensions/materials/internal/stock/tags_test.go b/extensions/materials/internal/stock/tags_test.go
+new file mode 100644
+index 00000000..4ebef7d9
+--- /dev/null
++++ b/extensions/materials/internal/stock/tags_test.go
+@@ -0,0 +1,919 @@
++package stock
++
++import (
++	"bytes"
++	"context"
++	"errors"
++	"log/slog"
++	"slices"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/prusa3d/materials/internal/dbtest"
++)
++
++func TestReadTagCreatesReaderSpool(t *testing.T) {
++	for _, engine := range dbtest.Engines(t) {
++		t.Run(string(engine.Name), func(t *testing.T) {
++			s, ctx := listStore(t, engine), context.Background()
++
++			if _, err := s.db.Exec(`UPDATE packages SET diameter_um = 1750 WHERE uuid = 'p-1'`); err != nil {
++				t.Fatal(err)
++			}
++
++			sp, state, err := s.ReadTag(ctx, "alice", TagRead{
++				UUID: "tag-1", MaterialUUID: "m-1", PackageUUID: "p-1", RemainingWeightG: new(640.0),
++			}, 10)
++			if err != nil || state != ReadCreated {
++				t.Fatalf("%v %v", state, err)
++			}
++
++			if sp.Source != SourceReader || sp.UUID != "tag-1" || sp.MaterialName != "Alpha" ||
++				sp.PackageUUID == nil || *sp.PackageUUID != "p-1" || sp.DiameterUM == nil || *sp.DiameterUM != 1750 ||
++				sp.FullWeightG == nil || *sp.FullWeightG != 1000 || sp.RemainingWeightG != 640 {
++				t.Fatalf("%+v", sp)
++			}
++
++			// Without a remaining weight the spool is full.
++			full, state, err := s.ReadTag(
++				ctx,
++				"alice",
++				TagRead{UUID: "tag-2", MaterialUUID: "m-1", PackageUUID: "p-1"},
++				10,
++			)
++			if err != nil || state != ReadCreated || full.RemainingWeightG != 1000 {
++				t.Fatalf("%+v %v %v", full, state, err)
++			}
++
++			// A material the catalogue lacks is a copy, labelled from the tag.
++			cp, state, err := s.ReadTag(ctx, "alice", TagRead{
++				UUID: "tag-3", MaterialUUID: "unknown", Abbreviation: "PLA", Type: "PLA", ColorRGBA: "#112233ff",
++				FullWeightG: new(750.0), RemainingWeightG: new(500.0),
++			}, 10)
++			if err != nil || state != ReadCreated {
++				t.Fatalf("%v %v", state, err)
++			}
++
++			if cp.Source != SourceReader || cp.MaterialName != "PLA" || cp.Type != "PLA" {
++				t.Fatalf("%+v", cp)
++			}
++
++			if cp.ColorRGBA != "#112233ff" || cp.MaterialUUID != "unknown" || cp.RemainingWeightG != 500 {
++				t.Fatalf("%+v", cp)
++			}
++
++			if cp.FullWeightG == nil || *cp.FullWeightG != 750 {
++				t.Fatalf("%+v", cp)
++			}
++		})
++	}
++}
++
++func TestReadTagSeedsConsumedSoPrinterDoesNotDoubleCharge(t *testing.T) {
++	for _, engine := range dbtest.Engines(t) {
++		t.Run(string(engine.Name), func(t *testing.T) {
++			s, ctx := listStore(t, engine), context.Background()
++
++			sp, state, err := s.ReadTag(ctx, "alice", TagRead{
++				UUID: "tag-1", MaterialUUID: "m-1", FullWeightG: new(1000.0),
++				RemainingWeightG: new(640.0), ConsumedWeightG: new(360.0),
++			}, 10)
++			if err != nil || state != ReadCreated {
++				t.Fatalf("%v %v", state, err)
++			}
++
++			if left, used := weights(t, s, sp.ID); left != 640 || used != 360 {
++				t.Fatalf("the read spool: %v g left, %v g used", left, used)
++			}
++
++			if _, err = s.Assign(ctx, "alice",
++				Assignment{DeviceID: "d1", ToolID: "0", SpoolID: &sp.ID, By: ByPerson}); err != nil {
++				t.Fatal(err)
++			}
++
++			// The printer reads the same tag and reports the grams it records.
++			used := 360.0
++			consumeAll(t, s, Reading{TagUUID: sp.UUID, TagConsumedG: &used})
++
++			if left, total := weights(t, s, sp.ID); left != 640 || total != 360 {
++				t.Fatalf("the printer's first report: %v g left, %v g used", left, total)
++			}
++
++			used = 400
++			consumeAll(t, s, Reading{TagUUID: sp.UUID, TagConsumedG: &used})
++
++			if left, total := weights(t, s, sp.ID); left != 600 || total != 400 {
++				t.Fatalf("40 g printed: %v g left, %v g used", left, total)
++			}
++
++			// A consumed weight below zero is refused like any other weight.
++			if _, _, err = s.ReadTag(
++				ctx,
++				"alice",
++				TagRead{
++					UUID:            "tag-2",
++					MaterialUUID:    "m-1",
++					ConsumedWeightG: new(-1.0),
++				},
++				10,
++			); !errors.Is(err, ErrInvalid) {
++				t.Fatalf("a negative consumed weight: %v", err)
++			}
++		})
++	}
++}
++
++func TestReadTagFindsAndUpdatesWeight(t *testing.T) {
++	for _, engine := range dbtest.Engines(t) {
++		t.Run(string(engine.Name), func(t *testing.T) {
++			s, ctx := listStore(t, engine), context.Background()
++			tag := TagRead{UUID: "tag-1", MaterialUUID: "m-1", PackageUUID: "p-1"}
++
++			first, _, err := s.ReadTag(ctx, "alice", tag, 10)
++			if err != nil {
++				t.Fatal(err)
++			}
++
++			tag.RemainingWeightG = new(640.0)
++
++			again, state, err := s.ReadTag(ctx, "alice", tag, 10)
++			if err != nil || state != ReadFound || again.ID != first.ID || again.RemainingWeightG != 640 {
++				t.Fatalf("%+v %v %v", again, state, err)
++			}
++
++			if left, used := weights(t, s, first.ID); left != 640 || used != 0 {
++				t.Fatalf("%v left, %v used", left, used)
++			}
++
++			// A read without a weight leaves it.
++			tag.RemainingWeightG = nil
++			if again, state, err = s.ReadTag(ctx, "alice", tag, 10); err != nil || state != ReadFound ||
++				again.RemainingWeightG != 640 {
++				t.Fatalf("%+v %v %v", again, state, err)
++			}
++		})
++	}
++}
++
++func TestReadTagOnToolKeepsWeight(t *testing.T) {
++	for _, engine := range dbtest.Engines(t) {
++		t.Run(string(engine.Name), func(t *testing.T) {
++			s, ctx := listStore(t, engine), context.Background()
++			tag := TagRead{UUID: "tag-1", MaterialUUID: "m-1", PackageUUID: "p-1", RemainingWeightG: new(900.0)}
++
++			sp, _, err := s.ReadTag(ctx, "alice", tag, 10)
++			if err != nil {
++				t.Fatal(err)
++			}
++
++			if _, err = s.Assign(
++				ctx,
++				"alice",
++				Assignment{DeviceID: "d1", ToolID: "0", SpoolID: &sp.ID, By: ByPerson},
++			); err != nil {
++				t.Fatal(err)
++			}
++
++			tag.RemainingWeightG = new(100.0)
++
++			got, state, err := s.ReadTag(ctx, "alice", tag, 10)
++			if err != nil || state != ReadFound || got.ID != sp.ID || got.RemainingWeightG != 900 {
++				t.Fatalf("%+v %v %v", got, state, err)
++			}
++		})
++	}
++}
++
++func TestReadTagOfArchivedSpoolChangesNothing(t *testing.T) {
++	for _, engine := range dbtest.Engines(t) {
++		t.Run(string(engine.Name), func(t *testing.T) {
++			s, ctx := listStore(t, engine), context.Background()
++			tag := TagRead{UUID: "tag-1", MaterialUUID: "m-1", PackageUUID: "p-1", RemainingWeightG: new(900.0)}
++
++			sp, _, err := s.ReadTag(ctx, "alice", tag, 10)
++			if err == nil {
++				_, err = s.UpdateSpool(ctx, sp.ID, SpoolPatch{Archived: new(true), ArchiveReason: new("other")})
++			}
++
++			if err != nil {
++				t.Fatal(err)
++			}
++
++			tag.RemainingWeightG = new(100.0)
++
++			got, state, err := s.ReadTag(ctx, "alice", tag, 10)
++			if err != nil || state != ReadArchived || got.ID != sp.ID || got.ArchivedAt == nil ||
++				got.RemainingWeightG != 900 {
++				t.Fatalf("%+v %v %v", got, state, err)
++			}
++
++			if left, _ := weights(t, s, sp.ID); left != 900 {
++				t.Fatalf("weight changed to %v", left)
++			}
++		})
++	}
++}
++
++func TestReadTagFreesDeletedSpoolsUUID(t *testing.T) {
++	for _, engine := range dbtest.Engines(t) {
++		t.Run(string(engine.Name), func(t *testing.T) {
++			s, ctx := listStore(t, engine), context.Background()
++			tag := TagRead{UUID: "tag-1", MaterialUUID: "m-1", PackageUUID: "p-1"}
++
++			old, _, err := s.ReadTag(ctx, "alice", tag, 10)
++			if err == nil {
++				err = s.DeleteSpool(ctx, old.ID, t0)
++			}
++
++			if err != nil {
++				t.Fatal(err)
++			}
++
++			got, state, err := s.ReadTag(ctx, "alice", tag, 1)
++			if err != nil || state != ReadCreated || got.ID == old.ID || got.UUID != "tag-1" ||
++				got.Source != SourceReader {
++				t.Fatalf("%+v %v %v", got, state, err)
++			}
++
++			var uuid string
++			if err = s.db.QueryRow(`SELECT uuid FROM spools WHERE id = $1`, old.ID).Scan(&uuid); err != nil {
++				t.Fatal(err)
++			}
++
++			if uuid == "" || uuid == "tag-1" {
++				t.Fatalf("the deleted spool kept uuid %q", uuid)
++			}
++		})
++	}
++}
++
++func TestReadTagOfManualUUIDIsInvalid(t *testing.T) {
++	for _, engine := range dbtest.Engines(t) {
++		t.Run(string(engine.Name), func(t *testing.T) {
++			s, ctx := newStore(t, engine), context.Background()
++			manual := addSpools(t, s, "alice", "m-a", 1, 300)[0]
++
++			if _, _, err := s.ReadTag(
++				ctx,
++				"alice",
++				TagRead{UUID: manual.UUID, MaterialUUID: "m-a"},
++				10,
++			); !errors.Is(
++				err,
++				ErrInvalid,
++			) {
++				t.Fatalf("want ErrInvalid, got %v", err)
++			}
++		})
++	}
++}
++
++func TestReadTagRefusesBadInput(t *testing.T) {
++	for _, engine := range dbtest.Engines(t) {
++		t.Run(string(engine.Name), func(t *testing.T) {
++			s, ctx := newStore(t, engine), context.Background()
++
++			for name, r := range map[string]TagRead{
++				"no uuid":          {MaterialUUID: "m-a"},
++				"negative":         {UUID: "t", MaterialUUID: "m-a", RemainingWeightG: new(-1.0)},
++				"negative full":    {UUID: "t", MaterialUUID: "m-a", FullWeightG: new(-1.0)},
++				"over 100 kg":      {UUID: "t", MaterialUUID: "m-a", RemainingWeightG: new(MaxWeightG + 1.0)},
++				"remaining > full": {UUID: "t", MaterialUUID: "m-a", FullWeightG: new(500.0), RemainingWeightG: new(501.0)},
++			} {
++				if _, _, err := s.ReadTag(ctx, "alice", r, 10); !errors.Is(err, ErrInvalid) {
++					t.Errorf("%s: want ErrInvalid, got %v", name, err)
++				}
++			}
++
++			if n := count(t, s, "spools"); n != 0 {
++				t.Fatalf("%d spools", n)
++			}
++		})
++	}
++}
++
++func TestReadTagPastLimitIsFull(t *testing.T) {
++	for _, engine := range dbtest.Engines(t) {
++		t.Run(string(engine.Name), func(t *testing.T) {
++			s, ctx := newStore(t, engine), context.Background()
++
++			if _, _, err := s.ReadTag(ctx, "alice", TagRead{UUID: "t1", MaterialUUID: "m-a"}, 1); err != nil {
++				t.Fatal(err)
++			}
++
++			if _, _, err := s.ReadTag(
++				ctx,
++				"alice",
++				TagRead{UUID: "t2", MaterialUUID: "m-a"},
++				1,
++			); !errors.Is(
++				err,
++				ErrFull,
++			) {
++				t.Fatalf("want ErrFull, got %v", err)
++			}
++
++			// A tag already in stock is found, not counted again.
++			if _, state, err := s.ReadTag(
++				ctx,
++				"alice",
++				TagRead{UUID: "t1", MaterialUUID: "m-a"},
++				1,
++			); err != nil ||
++				state != ReadFound {
++				t.Fatalf("%v %v", state, err)
++			}
++		})
++	}
++}
++
++func TestReadTagTwiceConcurrentlyMakesOneSpool(t *testing.T) {
++	for _, engine := range dbtest.Engines(t) {
++		t.Run(string(engine.Name), func(t *testing.T) {
++			s, ctx := newStore(t, engine), context.Background()
++
++			var (
++				wg     sync.WaitGroup
++				spools [2]Spool
++				states [2]ReadState
++				errs   [2]error
++			)
++
++			for i := range spools {
++				wg.Go(func() {
++					spools[i], states[i], errs[i] = s.ReadTag(
++						ctx,
++						"alice",
++						TagRead{UUID: "tag-1", MaterialUUID: "m-a"},
++						10,
++					)
++				})
++			}
++
++			wg.Wait()
++
++			for i := range errs {
++				if errs[i] != nil {
++					t.Fatalf("call %d: %v", i, errs[i])
++				}
++			}
++
++			if spools[0].ID != spools[1].ID || count(t, s, "spools") != 1 {
++				t.Fatalf("%d and %d, %d spools", spools[0].ID, spools[1].ID, count(t, s, "spools"))
++			}
++
++			created := 0
++
++			for _, st := range states {
++				if st == ReadCreated {
++					created++
++				}
++			}
++
++			if created < 1 {
++				t.Fatalf("no call created it: %v", states)
++			}
++		})
++	}
++}
++
++func TestPrinterThenReaderIsOneSpool(t *testing.T) {
++	for _, engine := range dbtest.Engines(t) {
++		t.Run(string(engine.Name), func(t *testing.T) {
++			s, ctx := newStore(t, engine), context.Background()
++
++			first, err := s.AddReported(
++				ctx,
++				"alice",
++				ReportedSpool{UUID: "tag-1", MaterialUUID: "m-a", FullWeightG: new(1000.0)},
++				10,
++			)
++			if err != nil {
++				t.Fatal(err)
++			}
++
++			got, state, err := s.ReadTag(ctx, "alice", TagRead{UUID: "tag-1", MaterialUUID: "m-a"}, 10)
++			if err != nil || state != ReadFound || got.ID != first.ID || got.Source != SourcePrinter {
++				t.Fatalf("%+v %v %v", got, state, err)
++			}
++		})
++	}
++}
++
++func TestReadTagClampsRemainingToStoredFull(t *testing.T) {
++	for _, engine := range dbtest.Engines(t) {
++		t.Run(string(engine.Name), func(t *testing.T) {
++			s, ctx := listStore(t, engine), context.Background()
++			tag := TagRead{UUID: "tag-1", MaterialUUID: "m-1", PackageUUID: "p-1"}
++
++			first, _, err := s.ReadTag(ctx, "alice", tag, 10)
++			if err != nil || first.FullWeightG == nil || *first.FullWeightG != 1000 {
++				t.Fatalf("%+v %v", first, err)
++			}
++
++			// A scale reads a little high: the spool is not heavier than it was full.
++			tag.RemainingWeightG = new(1012.0)
++
++			got, state, err := s.ReadTag(ctx, "alice", tag, 10)
++			if err != nil || state != ReadFound || got.RemainingWeightG != 1000 {
++				t.Fatalf("%+v %v %v", got, state, err)
++			}
++
++			if left, _ := weights(t, s, first.ID); left != 1000 {
++				t.Fatalf("stored %v", left)
++			}
++		})
++	}
++}
++
++// tagRow is what the tag columns of a spool hold.
++type tagRow struct {
++	UUID, Source, Reason string
++	Archived, Deleted    bool
++}
++
++func rowOf(t *testing.T, s *Store, id int64) (r tagRow) {
++	t.Helper()
++
++	if err := s.db.QueryRow(`SELECT uuid, source, COALESCE(archive_reason, ''), archived_at IS NOT NULL, deleted_at IS NOT NULL
++		FROM spools WHERE id = $1`, id).
++		Scan(&r.UUID, &r.Source, &r.Reason, &r.Archived, &r.Deleted); err != nil {
++		t.Fatal(err)
++	}
++
++	return r
++}
++
++// manualSpool adds a spool by hand, with notes to keep.
++func manualSpool(t *testing.T, s *Store, grams float64) Spool {
++	t.Helper()
++
++	got, err := s.AddSpools(context.Background(), "alice",
++		SpoolDraft{MaterialUUID: "m-1", RemainingWeightG: grams, Condition: "new", Notes: "dry box"}, 1, 100)
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	return got[0]
++}
++
++func TestAttachTagToManualSpool(t *testing.T) {
++	for _, engine := range dbtest.Engines(t) {
++		t.Run(string(engine.Name), func(t *testing.T) {
++			s, ctx := listStore(t, engine), context.Background()
++			sp := manualSpool(t, s, 640)
++
++			got, err := s.AttachTag(ctx, sp.ID, "tag-1", PreviousUnset, t0)
++			if err != nil {
++				t.Fatal(err)
++			}
++
++			if got.ID != sp.ID || got.UUID != "tag-1" || got.Source != SourceReader || got.RemainingWeightG != 640 ||
++				got.Notes != "dry box" || got.Location != sp.Location || got.MaterialUUID != sp.MaterialUUID {
++				t.Fatalf("%+v", got)
++			}
++
++			if row := rowOf(t, s, sp.ID); row.UUID != "tag-1" || row.Source != SourceReader {
++				t.Fatalf("%+v", row)
++			}
++		})
++	}
++}
++
++func TestAttachTagIsIdempotent(t *testing.T) {
++	for _, engine := range dbtest.Engines(t) {
++		t.Run(string(engine.Name), func(t *testing.T) {
++			s, ctx := listStore(t, engine), context.Background()
++			sp := manualSpool(t, s, 640)
++
++			first, err := s.AttachTag(ctx, sp.ID, "tag-1", PreviousUnset, t0)
++			if err != nil {
++				t.Fatal(err)
++			}
++
++			again, err := s.AttachTag(ctx, sp.ID, "tag-1", PreviousUnset, t0.Add(time.Hour))
++			if err != nil || again.ID != first.ID || again.UUID != "tag-1" || !again.UpdatedAt.Equal(first.UpdatedAt) {
++				t.Fatalf("%+v %v", again, err)
++			}
++		})
++	}
++}
++
++func TestAttachTagToPrinterSpoolRefuses(t *testing.T) {
++	for _, engine := range dbtest.Engines(t) {
++		t.Run(string(engine.Name), func(t *testing.T) {
++			s, ctx := listStore(t, engine), context.Background()
++
++			sp, err := s.AddReported(ctx, "alice", ReportedSpool{UUID: "tag-p", MaterialUUID: "m-1"}, 10)
++			if err != nil {
++				t.Fatal(err)
++			}
++
++			if _, err = s.AttachTag(ctx, sp.ID, "tag-1", PreviousUnset, t0); !errors.Is(err, ErrTaggedByPrinter) {
++				t.Fatalf("%v", err)
++			}
++
++			if row := rowOf(t, s, sp.ID); row.UUID != "tag-p" || row.Source != SourcePrinter {
++				t.Fatalf("%+v", row)
++			}
++		})
++	}
++}
++
++func TestAttachTagToArchivedOrMissingRefuses(t *testing.T) {
++	for _, engine := range dbtest.Engines(t) {
++		t.Run(string(engine.Name), func(t *testing.T) {
++			s, ctx := listStore(t, engine), context.Background()
++			sp := manualSpool(t, s, 640)
++
++			if _, err := s.AttachTag(ctx, 9999, "tag-1", PreviousUnset, t0); !errors.Is(err, ErrNotFound) {
++				t.Fatalf("missing: %v", err)
++			}
++
++			if _, err := s.UpdateSpool(
++				ctx,
++				sp.ID,
++				SpoolPatch{Archived: new(true), ArchiveReason: new("other")},
++			); err != nil {
++				t.Fatal(err)
++			}
++
++			if _, err := s.AttachTag(ctx, sp.ID, "tag-1", PreviousUnset, t0); !errors.Is(err, ErrSpoolArchived) {
++				t.Fatalf("archived: %v", err)
++			}
++
++			gone := manualSpool(t, s, 100)
++			if err := s.DeleteSpool(ctx, gone.ID, t0); err != nil {
++				t.Fatal(err)
++			}
++
++			if _, err := s.AttachTag(ctx, gone.ID, "tag-1", PreviousUnset, t0); !errors.Is(err, ErrNotFound) {
++				t.Fatalf("deleted: %v", err)
++			}
++		})
++	}
++}
++
++func TestAttachTagEmptyIsInvalid(t *testing.T) {
++	for _, engine := range dbtest.Engines(t) {
++		t.Run(string(engine.Name), func(t *testing.T) {
++			s, ctx := listStore(t, engine), context.Background()
++			sp := manualSpool(t, s, 640)
++
++			if _, err := s.AttachTag(ctx, sp.ID, "", PreviousUnset, t0); !errors.Is(err, ErrInvalid) {
++				t.Fatalf("%v", err)
++			}
++		})
++	}
++}
++
++// heldTag makes a reader spool of tag-1 and a manual spool to move it to.
++func heldTag(t *testing.T, s *Store) (holder, target Spool) {
++	t.Helper()
++
++	holder, _, err := s.ReadTag(context.Background(), "alice", TagRead{UUID: "tag-1", MaterialUUID: "m-1"}, 10)
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	return holder, manualSpool(t, s, 500)
++}
++
++func TestAttachTagHeldWithoutPreviousIsTaken(t *testing.T) {
++	for _, engine := range dbtest.Engines(t) {
++		t.Run(string(engine.Name), func(t *testing.T) {
++			s, ctx := listStore(t, engine), context.Background()
++			holder, target := heldTag(t, s)
++			before := rowOf(t, s, target.ID)
++
++			_, err := s.AttachTag(ctx, target.ID, "tag-1", PreviousUnset, t0)
++
++			var taken *TagTakenError
++			if !errors.As(err, &taken) || taken.SpoolID != holder.ID {
++				t.Fatalf("%v", err)
++			}
++
++			if row := rowOf(t, s, holder.ID); row.UUID != "tag-1" || row.Archived {
++				t.Fatalf("holder %+v", row)
++			}
++
++			if row := rowOf(t, s, target.ID); row != before {
++				t.Fatalf("target %+v, was %+v", row, before)
++			}
++		})
++	}
++}
++
++func TestAttachTagMovedArchivesPrevious(t *testing.T) {
++	for _, engine := range dbtest.Engines(t) {
++		t.Run(string(engine.Name), func(t *testing.T) {
++			s, ctx, h := listStore(t, engine), context.Background(), &heard{}
++			s.Watch(h)
++
++			holder, target := heldTag(t, s)
++			h.reset()
++
++			got, err := s.AttachTag(ctx, target.ID, "tag-1", PreviousArchive, t0)
++			if err != nil || got.ID != target.ID || got.UUID != "tag-1" || got.Source != SourceReader {
++				t.Fatalf("%+v %v", got, err)
++			}
++
++			old := rowOf(t, s, holder.ID)
++			if !old.Archived || old.Reason != "consumed" || old.Source != SourceManual || old.UUID == "tag-1" ||
++				old.UUID == "" {
++				t.Fatalf("holder %+v", old)
++			}
++
++			if !slices.Contains(h.spools, holder.ID) || !slices.Contains(h.spools, target.ID) {
++				t.Fatalf("heard %v", h.spools)
++			}
++
++			// The reusable clip tag: a read of it now answers the new spool.
++			read, state, err := s.ReadTag(ctx, "alice", TagRead{UUID: "tag-1", MaterialUUID: "m-1"}, 10)
++			if err != nil || state != ReadFound || read.ID != target.ID {
++				t.Fatalf("%+v %v %v", read, state, err)
++			}
++		})
++	}
++}
++
++func TestAttachTagMovedKeepsPrevious(t *testing.T) {
++	for _, engine := range dbtest.Engines(t) {
++		t.Run(string(engine.Name), func(t *testing.T) {
++			s, ctx := listStore(t, engine), context.Background()
++			holder, target := heldTag(t, s)
++
++			if _, err := s.AttachTag(ctx, target.ID, "tag-1", PreviousKeep, t0); err != nil {
++				t.Fatal(err)
++			}
++
++			old := rowOf(t, s, holder.ID)
++			if old.Archived || old.Source != SourceManual || old.UUID == "tag-1" || old.UUID == "" {
++				t.Fatalf("holder %+v", old)
++			}
++
++			if row := rowOf(t, s, target.ID); row.UUID != "tag-1" || row.Source != SourceReader {
++				t.Fatalf("target %+v", row)
++			}
++		})
++	}
++}
++
++func TestAttachTagMovedFromArchivedHolder(t *testing.T) {
++	for _, engine := range dbtest.Engines(t) {
++		t.Run(string(engine.Name), func(t *testing.T) {
++			s, ctx := listStore(t, engine), context.Background()
++			holder, target := heldTag(t, s)
++
++			if _, err := s.UpdateSpool(
++				ctx,
++				holder.ID,
++				SpoolPatch{Archived: new(true), ArchiveReason: new("lost")},
++			); err != nil {
++				t.Fatal(err)
++			}
++
++			if _, err := s.AttachTag(ctx, target.ID, "tag-1", PreviousArchive, t0); err != nil {
++				t.Fatal(err)
++			}
++
++			old := rowOf(t, s, holder.ID)
++			if !old.Archived || old.Reason != "lost" || old.Source != SourceManual || old.UUID == "tag-1" {
++				t.Fatalf("holder %+v", old)
++			}
++		})
++	}
++}
++
++func TestAttachTagHeldBySpoolOnToolRefuses(t *testing.T) {
++	for _, engine := range dbtest.Engines(t) {
++		t.Run(string(engine.Name), func(t *testing.T) {
++			s, ctx := listStore(t, engine), context.Background()
++			holder, target := heldTag(t, s)
++
++			if _, err := s.Assign(
++				ctx,
++				"alice",
++				Assignment{DeviceID: "d1", ToolID: "0", SpoolID: &holder.ID, By: ByPerson},
++			); err != nil {
++				t.Fatal(err)
++			}
++
++			before := rowOf(t, s, target.ID)
++
++			for _, prev := range []Previous{PreviousUnset, PreviousArchive, PreviousKeep} {
++				if _, err := s.AttachTag(ctx, target.ID, "tag-1", prev, t0); !errors.Is(err, ErrSpoolAssigned) {
++					t.Fatalf("%q: %v", prev, err)
++				}
++			}
++
++			if row := rowOf(t, s, holder.ID); row.UUID != "tag-1" || row.Archived {
++				t.Fatalf("holder %+v", row)
++			}
++
++			if row := rowOf(t, s, target.ID); row != before {
++				t.Fatalf("target %+v", row)
++			}
++		})
++	}
++}
++
++func TestAttachTagFreesDeletedHolder(t *testing.T) {
++	for _, engine := range dbtest.Engines(t) {
++		t.Run(string(engine.Name), func(t *testing.T) {
++			s, ctx := listStore(t, engine), context.Background()
++			holder, target := heldTag(t, s)
++
++			if err := s.DeleteSpool(ctx, holder.ID, t0); err != nil {
++				t.Fatal(err)
++			}
++
++			if _, err := s.AttachTag(ctx, target.ID, "tag-1", PreviousUnset, t0); err != nil {
++				t.Fatal(err)
++			}
++
++			if row := rowOf(t, s, holder.ID); row.UUID == "tag-1" || !row.Deleted {
++				t.Fatalf("holder %+v", row)
++			}
++
++			if row := rowOf(t, s, target.ID); row.UUID != "tag-1" || row.Source != SourceReader {
++				t.Fatalf("target %+v", row)
++			}
++		})
++	}
++}
++
++func TestAttachTagOfManualUUIDIsInvalid(t *testing.T) {
++	for _, engine := range dbtest.Engines(t) {
++		t.Run(string(engine.Name), func(t *testing.T) {
++			s, ctx := listStore(t, engine), context.Background()
++			a, b := manualSpool(t, s, 100), manualSpool(t, s, 200)
++
++			if _, err := s.AttachTag(ctx, b.ID, a.UUID, PreviousArchive, t0); !errors.Is(err, ErrInvalid) {
++				t.Fatalf("%v", err)
++			}
++		})
++	}
++}
++
++func TestAttachThenPrinterReadIsSameSpool(t *testing.T) {
++	for _, engine := range dbtest.Engines(t) {
++		t.Run(string(engine.Name), func(t *testing.T) {
++			s, ctx := listStore(t, engine), context.Background()
++			sp := manualSpool(t, s, 640)
++
++			if _, err := s.AttachTag(ctx, sp.ID, "tag-1", PreviousUnset, t0); err != nil {
++				t.Fatal(err)
++			}
++
++			got, err := s.AddReported(ctx, "alice", ReportedSpool{UUID: "tag-1", MaterialUUID: "m-1"}, 10)
++			if err != nil || got.ID != sp.ID {
++				t.Fatalf("%+v %v", got, err)
++			}
++
++			id, ok, err := s.SpoolByUUID(ctx, "tag-1")
++			if err != nil || !ok || id != sp.ID {
++				t.Fatalf("%v %v %v", id, ok, err)
++			}
++		})
++	}
++}
++
++func TestAttachTagHeldByArchivedWithoutPreviousIsTaken(t *testing.T) {
++	for _, engine := range dbtest.Engines(t) {
++		t.Run(string(engine.Name), func(t *testing.T) {
++			s, ctx := listStore(t, engine), context.Background()
++			holder, target := heldTag(t, s)
++
++			if _, err := s.db.ExecContext(
++				ctx,
++				`UPDATE spools SET archived_at = $2, archive_reason = 'consumed' WHERE id = $1`,
++				holder.ID,
++				t0,
++			); err != nil {
++				t.Fatal(err)
++			}
++
++			_, err := s.AttachTag(ctx, target.ID, "tag-1", PreviousUnset, t0)
++
++			var taken *TagTakenError
++			if !errors.As(err, &taken) || taken.SpoolID != holder.ID {
++				t.Fatalf("%v", err)
++			}
++
++			if row := rowOf(t, s, holder.ID); row.UUID != "tag-1" || !row.Archived {
++				t.Fatalf("holder %+v", row)
++			}
++		})
++	}
++}
++
++func TestAttachTagConcurrentAnswersTaken(t *testing.T) {
++	for _, engine := range dbtest.Engines(t) {
++		t.Run(string(engine.Name), func(t *testing.T) {
++			s, ctx := listStore(t, engine), context.Background()
++			a, b := manualSpool(t, s, 100), manualSpool(t, s, 200)
++
++			var (
++				wg   sync.WaitGroup
++				errs [2]error
++			)
++
++			for i, id := range []int64{a.ID, b.ID} {
++				wg.Go(func() { _, errs[i] = s.AttachTag(ctx, id, "tag-1", PreviousUnset, t0) })
++			}
++
++			wg.Wait()
++
++			ok := 0
++
++			for _, err := range errs {
++				var taken *TagTakenError
++
++				switch {
++				case err == nil:
++					ok++
++				case !errors.As(err, &taken):
++					t.Fatalf("a generic error: %v", err)
++				}
++			}
++
++			if ok != 1 {
++				t.Fatalf("%d attaches succeeded: %v", ok, errs)
++			}
++
++			var held int
++			if err := s.db.QueryRow(`SELECT COUNT(*) FROM spools WHERE uuid = 'tag-1'`).
++				Scan(&held); err != nil ||
++				held != 1 {
++				t.Fatalf("%d spools carry the tag, %v", held, err)
++			}
++		})
++	}
++}
++
++func TestAttachTagOfOwnManualUUIDIsInvalid(t *testing.T) {
++	for _, engine := range dbtest.Engines(t) {
++		t.Run(string(engine.Name), func(t *testing.T) {
++			s, ctx := listStore(t, engine), context.Background()
++			sp := manualSpool(t, s, 100)
++
++			if _, err := s.AttachTag(ctx, sp.ID, sp.UUID, PreviousUnset, t0); !errors.Is(err, ErrInvalid) {
++				t.Fatalf("%v", err)
++			}
++
++			if row := rowOf(t, s, sp.ID); row.UUID != sp.UUID || row.Source != SourceManual {
++				t.Fatalf("%+v", row)
++			}
++		})
++	}
++}
++
++func TestReadTagClampLogsOnlyWhenWritten(t *testing.T) {
++	for _, engine := range dbtest.Engines(t) {
++		t.Run(string(engine.Name), func(t *testing.T) {
++			s, ctx := listStore(t, engine), context.Background()
++
++			var out bytes.Buffer
++
++			s.Log(slog.New(slog.NewTextHandler(&out, nil)))
++
++			tag := TagRead{UUID: "tag-1", MaterialUUID: "m-1", PackageUUID: "p-1"}
++
++			sp, _, err := s.ReadTag(ctx, "alice", tag, 10)
++			if err != nil {
++				t.Fatal(err)
++			}
++
++			if _, err = s.Assign(
++				ctx,
++				"alice",
++				Assignment{DeviceID: "d1", ToolID: "0", SpoolID: &sp.ID, By: ByPerson},
++			); err != nil {
++				t.Fatal(err)
++			}
++
++			tag.RemainingWeightG = new(1012.0)
++
++			if _, _, err = s.ReadTag(ctx, "alice", tag, 10); err != nil {
++				t.Fatal(err)
++			}
++
++			if strings.Contains(out.String(), "clamped") {
++				t.Fatalf("logged a clamp for a spool on a tool: %s", out.String())
++			}
++		})
++	}
++}
++
++func TestTagTakenErrorNamesNoSpoolWhenTheHolderIsGone(t *testing.T) {
++	if got := (&TagTakenError{}).Error(); strings.Contains(got, "spool 0") {
++		t.Errorf("a gone holder: %q", got)
++	}
++
++	if got := (&TagTakenError{SpoolID: 7}).Error(); got != "spool 7 carries the tag" {
++		t.Errorf("a holder: %q", got)
++	}
++}
+diff --git a/extensions/materials/main.go b/extensions/materials/main.go
+index 389338df..8d25b3e3 100644
+--- a/extensions/materials/main.go
++++ b/extensions/materials/main.go
+@@ -108,7 +108,7 @@ import (
+ // manifest's, and the host holds the two to each other.
+ const (
+ 	name    = "materials"
+-	release = extension.Version("0.2.8")
++	release = extension.Version("0.3.0")
+ )
+ 
+ // Settings is what an operator writes under this instance's config block. The
+@@ -261,6 +261,7 @@ func methods(live *settings.Live, opened *database, conn *wirerpc.Conn) wirerpc.
+ 				// Every change the store commits is told to other modules.
+ 				notifier := notify.New(busapi.NewClient(conn), store, log)
+ 				store.Watch(notifier)
++				store.Log(log)
+ 				opened.swap(
+ 					db,
+ 					imports,
+diff --git a/extensions/materials/migrations/postgres/20261129T060000_diameter_mm.sql b/extensions/materials/migrations/postgres/20261129T060000_diameter_mm.sql
+new file mode 100644
+index 00000000..355f72fe
+--- /dev/null
++++ b/extensions/materials/migrations/postgres/20261129T060000_diameter_mm.sql
+@@ -0,0 +1,15 @@
++-- Filament diameters read from the OpenPrintTag database in millimetres.
++
++-- The database moved filament_diameter from micrometres (1750) to millimetres
++-- (1.75). The importer kept reading it as whole micrometres, so 1.75 was
++-- stored as 1, 2.85 as 2 and 3.0 as 3. The importer now converts; this puts
++-- right the catalogue rows and the spools that copied a package's diameter
++-- before it did. No real filament is 1, 2 or 3 micrometres across, so these
++-- values can only be the truncated millimetres. Custom materials are typed by
++-- a person and are left alone.
++UPDATE packages SET diameter_um = CASE diameter_um WHEN 1 THEN 1750 WHEN 2 THEN 2850 WHEN 3 THEN 3000 END
++    WHERE diameter_um IN (1, 2, 3);
++UPDATE packages_next SET diameter_um = CASE diameter_um WHEN 1 THEN 1750 WHEN 2 THEN 2850 WHEN 3 THEN 3000 END
++    WHERE diameter_um IN (1, 2, 3);
++UPDATE spools SET diameter_um = CASE diameter_um WHEN 1 THEN 1750 WHEN 2 THEN 2850 WHEN 3 THEN 3000 END
++    WHERE diameter_um IN (1, 2, 3);
+diff --git a/extensions/materials/migrations/postgres/20261129T120000_reader_source.sql b/extensions/materials/migrations/postgres/20261129T120000_reader_source.sql
+new file mode 100644
+index 00000000..7c7c895f
+--- /dev/null
++++ b/extensions/materials/migrations/postgres/20261129T120000_reader_source.sql
+@@ -0,0 +1,6 @@
++-- Spools read by a tag reader.
++
++-- A tag reader registers spools by the uuid of their tag, as a printer does,
++-- so a spool's source can now be 'reader'.
++ALTER TABLE spools DROP CONSTRAINT spools_source_check;
++ALTER TABLE spools ADD CONSTRAINT spools_source_check CHECK (source IN ('manual', 'printer', 'reader'));
+diff --git a/extensions/materials/migrations/sqlite/20261129T060000_diameter_mm.sql b/extensions/materials/migrations/sqlite/20261129T060000_diameter_mm.sql
+new file mode 100644
+index 00000000..355f72fe
+--- /dev/null
++++ b/extensions/materials/migrations/sqlite/20261129T060000_diameter_mm.sql
+@@ -0,0 +1,15 @@
++-- Filament diameters read from the OpenPrintTag database in millimetres.
++
++-- The database moved filament_diameter from micrometres (1750) to millimetres
++-- (1.75). The importer kept reading it as whole micrometres, so 1.75 was
++-- stored as 1, 2.85 as 2 and 3.0 as 3. The importer now converts; this puts
++-- right the catalogue rows and the spools that copied a package's diameter
++-- before it did. No real filament is 1, 2 or 3 micrometres across, so these
++-- values can only be the truncated millimetres. Custom materials are typed by
++-- a person and are left alone.
++UPDATE packages SET diameter_um = CASE diameter_um WHEN 1 THEN 1750 WHEN 2 THEN 2850 WHEN 3 THEN 3000 END
++    WHERE diameter_um IN (1, 2, 3);
++UPDATE packages_next SET diameter_um = CASE diameter_um WHEN 1 THEN 1750 WHEN 2 THEN 2850 WHEN 3 THEN 3000 END
++    WHERE diameter_um IN (1, 2, 3);
++UPDATE spools SET diameter_um = CASE diameter_um WHEN 1 THEN 1750 WHEN 2 THEN 2850 WHEN 3 THEN 3000 END
++    WHERE diameter_um IN (1, 2, 3);
+diff --git a/extensions/materials/migrations/sqlite/20261129T120000_reader_source.sql b/extensions/materials/migrations/sqlite/20261129T120000_reader_source.sql
+new file mode 100644
+index 00000000..f0005dde
+--- /dev/null
++++ b/extensions/materials/migrations/sqlite/20261129T120000_reader_source.sql
+@@ -0,0 +1,12 @@
++-- Spools read by a tag reader.
++
++-- A tag reader registers spools by the uuid of their tag, as a printer does,
++-- so a spool's source can now be 'reader'. SQLite cannot change a CHECK, and
++-- rebuilding the table would fight the foreign key from assignments. So the
++-- column is swapped for a new one that allows the third value. The source
++-- column has no index and no CHECK but its own, so SQLite can drop it.
++ALTER TABLE spools ADD COLUMN source_next TEXT NOT NULL DEFAULT 'manual'
++    CHECK (source_next IN ('manual', 'printer', 'reader'));
++UPDATE spools SET source_next = source;
++ALTER TABLE spools DROP COLUMN source;
++ALTER TABLE spools RENAME COLUMN source_next TO source;
+diff --git a/extensions/materials/module.yaml b/extensions/materials/module.yaml
+index aa87675c..ff64e52c 100644
+--- a/extensions/materials/module.yaml
++++ b/extensions/materials/module.yaml
+@@ -15,7 +15,7 @@ name: materials
+ # which is what a module with a process needs. The browser half is declared
+ # beside it, as `service.assets`.
+ kind: sink
+-version: 0.2.8
++version: 0.3.0
+ license: OCL v1.1 + Micro v1 + NoSaaS v1 + SWAtt v1
+ # What a marketplace card prints beside the name: the title a person reads,
+ # one sentence about this module, and who answers for it. The install copies
+diff --git a/extensions/materials/openapi.json b/extensions/materials/openapi.json
+index 24a1a887..7b1f88aa 100644
+--- a/extensions/materials/openapi.json
++++ b/extensions/materials/openapi.json
+@@ -2,7 +2,7 @@
+   "openapi": "3.1.0",
+   "info": {
+     "title": "materials",
+-    "version": "0.2.8",
++    "version": "0.3.0",
+     "description": "The routes materials serves. Every path is relative to the mount the host assigns, and the host serves this document rebased under it at <mount>/openapi.json. Every answer is JSON with snake_case fields and RFC 3339 times; a refusal is application/problem+json."
+   },
+   "paths": {
+@@ -1201,8 +1201,8 @@
+     "/spools/{id}/merge": {
+       "post": {
+         "operationId": "merge-spool",
+-        "summary": "Merge a spool into the one a printer read",
+-        "description": "Says that a spool added by hand and a spool a printer read off its NFC tag are one spool. The printer spool keeps its uuid, its source and its values, and takes the location and the notes of the other where it has none. The spool added by hand leaves stock. Anything but a manual spool into a printer spool of the same material is materials/MERGE_REFUSED, and a manual spool on a tool is materials/SPOOL_ASSIGNED. Either spool archived is materials/SPOOL_ARCHIVED. The host takes operate_resource on the module's instance before this is called.",
++        "summary": "Merge a spool into the tagged spool it is",
++        "description": "Says that a spool added by hand and a spool read off its NFC tag are one spool. The tagged spool keeps its uuid, its source and its values, and takes the location and the notes of the other where it has none. The spool added by hand leaves stock. Anything but a manual spool into a tagged spool of the same material is materials/MERGE_REFUSED, and a manual spool on a tool is materials/SPOOL_ASSIGNED. Either spool archived is materials/SPOOL_ARCHIVED. The host takes operate_resource on the module's instance before this is called.",
+         "parameters": [
+           {
+             "name": "id",
+@@ -1227,7 +1227,83 @@
+         },
+         "responses": {
+           "200": {
+-            "description": "The printer spool as it is now.",
++            "description": "The tagged spool as it is now.",
++            "content": {
++              "application/json": {
++                "schema": {
++                  "$ref": "#/components/schemas/Spool"
++                }
++              }
++            }
++          },
++          "default": {
++            "$ref": "#/components/responses/Refused"
++          }
++        }
++      }
++    },
++    "/tags/read": {
++      "post": {
++        "operationId": "read-tag",
++        "summary": "Add the spool a tag reader read, or find it",
++        "description": "Says that a tag reader read a spool off its NFC tag. A tag no spool has makes a new spool of source reader, which counts against max_spools (materials/SHELF_FULL). A tag a spool in stock has finds that spool and answers it with state found: a weight on the read sets the remaining weight of a spool that is on no tool, and is cut to the spool's full weight where it passes it. A spool on a tool keeps its weight, as its printer owns it. consumed_weight_g is used only by a new spool. Two reads of one new tag at once answer one spool, and the read that loses does not write its weight. A tag only an archived spool has changes nothing and is answered with state archived, so the caller decides. A tag a spool deleted earlier had is free. No tag, a weight below zero, a remaining weight above the full weight, and the uuid of a spool added by hand are materials/SPOOL_INVALID. The host takes operate_resource on the module's instance before this is called.",
++        "requestBody": {
++          "required": true,
++          "content": {
++            "application/json": {
++              "schema": {
++                "$ref": "#/components/schemas/TagRead"
++              }
++            }
++          }
++        },
++        "responses": {
++          "200": {
++            "description": "The spool and what the read did with it.",
++            "content": {
++              "application/json": {
++                "schema": {
++                  "$ref": "#/components/schemas/TagReadAnswer"
++                }
++              }
++            }
++          },
++          "default": {
++            "$ref": "#/components/responses/Refused"
++          }
++        }
++      }
++    },
++    "/spools/{id}/tag": {
++      "post": {
++        "operationId": "attach-tag",
++        "summary": "Attach a tag to a spool",
++        "description": "Makes the tag the uuid of a spool in stock and its source reader, so a read of the tag finds it. Its weight, location, notes and history stay. A spool that carries the tag already is answered unchanged. Another spool with the tag is refused with materials/TAG_TAKEN and params.spool_id, whether it is in stock or archived, until the caller sends the request again with previous: archive archives it as consumed, keep leaves it as it is, in stock or archived. Either way it gives the tag up for a new uuid and the source manual. params.spool_id is left out when that spool was removed while the request ran. A reader spool given a new tag gives up its old one, and a read of the old tag no longer finds it. A tag a deleted spool had is free. A tagged spool a printer reads is materials/TAGGED_BY_PRINTER, an archived target materials/SPOOL_ARCHIVED, a holder on a tool materials/SPOOL_ASSIGNED, and a spool that is not there materials/NOT_FOUND. No tag, a previous that is neither, and the uuid of a spool added by hand are materials/SPOOL_INVALID. The host takes operate_resource on the module's instance before this is called.",
++        "parameters": [
++          {
++            "name": "id",
++            "in": "path",
++            "required": true,
++            "description": "The spool's id.",
++            "schema": {
++              "type": "integer",
++              "minimum": 1
++            }
++          }
++        ],
++        "requestBody": {
++          "required": true,
++          "content": {
++            "application/json": {
++              "schema": {
++                "$ref": "#/components/schemas/AttachTagRequest"
++              }
++            }
++          }
++        },
++        "responses": {
++          "200": {
++            "description": "The spool as it is now.",
+             "content": {
+               "application/json": {
+                 "schema": {
+@@ -1281,6 +1357,8 @@
+               "materials/SPOOL_INVALID",
+               "materials/SPOOL_ON_ANOTHER_TOOL",
+               "materials/STORE_FAILED",
++              "materials/TAGGED_BY_PRINTER",
++              "materials/TAG_TAKEN",
+               "materials/TOOL_REFUSED"
+             ]
+           },
+@@ -1923,15 +2001,16 @@
+           "uuid": {
+             "type": "string",
+             "format": "uuid",
+-            "description": "The spool's own identity. A spool a printer reports carries the uuid of its tag."
++            "description": "The spool's own identity. A spool a printer or a tag reader read carries the uuid of its tag."
+           },
+           "source": {
+             "type": "string",
+             "enum": [
+               "manual",
+-              "printer"
++              "printer",
++              "reader"
+             ],
+-            "description": "Whether a person added the spool or a printer reported it."
++            "description": "Whether a person added the spool, a printer reported it, or a tag reader read it."
+           },
+           "material_uuid": {
+             "type": "string",
+@@ -2587,13 +2666,13 @@
+       },
+       "MergeRequest": {
+         "type": "object",
+-        "description": "The spool a printer reported that a spool added by hand is.",
++        "description": "The tagged spool that a spool added by hand is.",
+         "properties": {
+           "into": {
+             "type": "integer",
+             "format": "int64",
+             "minimum": 1,
+-            "description": "The id of the printer spool."
++            "description": "The id of the tagged spool."
+           }
+         },
+         "required": [
+@@ -2713,6 +2792,101 @@
+             "description": "The offset of the next page, absent on the last."
+           }
+         }
++      },
++      "TagRead": {
++        "type": "object",
++        "description": "A spool a tag reader read off its NFC tag. Only tag_uuid is required: the other fields describe the spool when the catalogue does not hold it.",
++        "properties": {
++          "tag_uuid": {
++            "type": "string",
++            "minLength": 1,
++            "description": "The uuid of the tag. It is the uuid of the spool."
++          },
++          "material_uuid": {
++            "type": "string",
++            "description": "The catalogue material's uuid."
++          },
++          "package_uuid": {
++            "type": "string",
++            "description": "The catalogue package's uuid."
++          },
++          "abbreviation": {
++            "type": "string",
++            "description": "The material's abbreviation, for a material the catalogue lacks."
++          },
++          "type": {
++            "type": "string",
++            "description": "The material's type, for a material the catalogue lacks."
++          },
++          "color_rgba": {
++            "type": "string",
++            "description": "The colour as #rrggbbaa."
++          },
++          "full_weight_g": {
++            "type": "number",
++            "minimum": 0,
++            "description": "The weight of a full spool. Left out is not said."
++          },
++          "remaining_weight_g": {
++            "type": "number",
++            "minimum": 0,
++            "description": "What is left of it. Left out is not said. It is not above full_weight_g."
++          },
++          "consumed_weight_g": {
++            "type": "number",
++            "minimum": 0,
++            "description": "What the tag records as used. A new spool's consumed count starts from it, so a printer that later reports the same grams off the tag does not take them off again. A spool that already has the tag keeps its count. Left out is 0 on a new spool."
++          }
++        },
++        "required": [
++          "tag_uuid"
++        ],
++        "additionalProperties": false
++      },
++      "TagReadAnswer": {
++        "type": "object",
++        "description": "The spool of a tag read and what the read did with it.",
++        "properties": {
++          "spool": {
++            "$ref": "#/components/schemas/Spool"
++          },
++          "state": {
++            "type": "string",
++            "enum": [
++              "created",
++              "found",
++              "archived"
++            ],
++            "description": "created is a spool made for a tag no spool had, found a spool in stock that had it, archived an archived spool that has it and is left as it was."
++          }
++        },
++        "required": [
++          "spool",
++          "state"
++        ]
++      },
++      "AttachTagRequest": {
++        "type": "object",
++        "description": "The tag to attach to a spool, and what becomes of the spool that has it.",
++        "properties": {
++          "tag_uuid": {
++            "type": "string",
++            "minLength": 1,
++            "description": "The uuid of the tag."
++          },
++          "previous": {
++            "type": "string",
++            "enum": [
++              "archive",
++              "keep"
++            ],
++            "description": "What becomes of the other spool that carries the tag: archive archives it as consumed, keep leaves it as it is, in stock or archived. Left out is refused with materials/TAG_TAKEN while another spool has the tag."
++          }
++        },
++        "required": [
++          "tag_uuid"
++        ],
++        "additionalProperties": false
+       }
+     },
+     "responses": {
+diff --git a/extensions/materials/ui/package.json b/extensions/materials/ui/package.json
+index addc5e16..5fb8f65a 100644
+--- a/extensions/materials/ui/package.json
++++ b/extensions/materials/ui/package.json
+@@ -1,6 +1,6 @@
+ {
+   "name": "materials-ui",
+-  "version": "0.2.8",
++  "version": "0.3.0",
+   "private": true,
+   "description": "The browser half of the materials module, on the component library, built into the bundle the host serves.",
+   "type": "module",
+diff --git a/extensions/materials/ui/src/locales/cs.json b/extensions/materials/ui/src/locales/cs.json
+index 364a7c50..29c4b05a 100644
+--- a/extensions/materials/ui/src/locales/cs.json
++++ b/extensions/materials/ui/src/locales/cs.json
+@@ -300,12 +300,12 @@
+   "materials.assignPrinter.noTools": "Tiskárna zatím nenahlásila své nástroje. Zkus to za chvíli znovu.",
+   "materials.assignPrinter.back": "‹ Zpět na tiskárny",
+   "materials.merge.title": "Sloučit cívku {id} s cívkou z NFC",
+-  "materials.merge.pick": "Cívka, kterou tiskárna přečetla",
++  "materials.merge.pick": "Cívka s NFC štítkem",
+   "materials.merge.ask": "Cívka #{from} a cívka #{into} jsou jedna cívka. Cívka #{from} zmizí ze seznamu a cívka #{into} převezme její umístění a poznámky, pokud je nemá.",
+   "materials.merge.confirm": "Sloučit",
+   "materials.merge.target": "Cívka #{id} · {g} g",
+-  "materials.merge.reading": "Načítám cívky přečtené tiskárnou",
+-  "materials.merge.none": "Tento materiál nemá žádnou cívku přečtenou tiskárnou.",
++  "materials.merge.reading": "Načítám cívky s NFC štítkem",
++  "materials.merge.none": "Tento materiál nemá žádnou cívku přečtenou z NFC štítku.",
+   "materials.spools.empty.heading": "Žádné cívky tohoto materiálu",
+   "materials.spools.empty.description": "Přidej cívku a uvidíš ji tady.",
+   "materials.edit.title": "Upravit cívku {id}",
+@@ -381,6 +381,7 @@
+   "materials.header.inUse": "Už přiřazeno",
+   "materials.printer.none": "Není přiřazený žádný materiál",
+   "materials.printer.fromMaterials": "Z Materiálů",
++  "materials.reader.nfcTitle": "Přečteno čtečkou z NFC štítku cívky",
+   "materials.printer.nfcBadge": "NFC",
+   "materials.printer.nfcTitle": "Přečteno tiskárnou z NFC štítku cívky",
+   "materials.printer.weight": "{left} / {full} g",
+@@ -410,7 +411,7 @@
+   "error.materials/LOCATIONS_FULL": "Modul už uchovává 100 umístění. Nejdřív jedno smaž v Nastavení, Rozšíření, Materiály.",
+   "error.materials/MATERIAL_IN_USE": "Tento materiál stále používají cívky.",
+   "error.materials/MATERIAL_INVALID": "Jedno pole tohoto materiálu je mimo hodnoty, které modul přijímá.",
+-  "error.materials/MERGE_REFUSED": "Sloučit lze jen ručně přidanou cívku, a to s cívkou stejného materiálu přečtenou tiskárnou.",
++  "error.materials/MERGE_REFUSED": "Sloučit lze jen ručně přidanou cívku, a to s cívkou stejného materiálu, která má NFC štítek.",
+   "error.materials/NO_PRINCIPAL": "Server nedokázal říct, kdo se ptá, a volání odmítl.",
+   "error.materials/NOT_FOUND": "Nic s tímto id neexistuje.",
+   "error.materials/NOT_OPERATOR": "K ovládání této tiskárny potřebuješ oprávnění.",
+@@ -421,5 +422,7 @@
+   "error.materials/SPOOL_ON_ANOTHER_TOOL": "Tato cívka je v jiném nástroji tiskárny. Nejdřív ji tam odeber.",
+   "error.materials/SPOOL_INVALID": "Jedno pole této cívky je mimo hodnoty, které modul přijímá.",
+   "error.materials/STORE_FAILED": "Úložiště záznamů neodpovědělo. Zkus to za chvíli znovu.",
++  "error.materials/TAG_TAKEN": "Tento štítek má jiná cívka. Zvolte, zda ji archivovat, nebo ponechat.",
++  "error.materials/TAGGED_BY_PRINTER": "Cívka, kterou čte tiskárna, si ponechá štítek, který tiskárna čte.",
+   "error.materials/TOOL_REFUSED": "Materiál v tomto nástroji nelze změnit v aktuálním stavu tiskárny."
+ }
+diff --git a/extensions/materials/ui/src/locales/en.json b/extensions/materials/ui/src/locales/en.json
+index 0cd9bd83..0db14bdf 100644
+--- a/extensions/materials/ui/src/locales/en.json
++++ b/extensions/materials/ui/src/locales/en.json
+@@ -300,12 +300,12 @@
+   "materials.assignPrinter.noTools": "This printer has not reported its tools yet. Try again in a moment.",
+   "materials.assignPrinter.back": "‹ Back to printers",
+   "materials.merge.title": "Merge spool {id} into an NFC spool",
+-  "materials.merge.pick": "The spool a printer read",
++  "materials.merge.pick": "The tagged spool",
+   "materials.merge.ask": "Spool #{from} and spool #{into} are one spool. Spool #{from} leaves the list, and spool #{into} takes its location and notes where it has none.",
+   "materials.merge.confirm": "Merge",
+   "materials.merge.target": "Spool #{id} · {g} g",
+-  "materials.merge.reading": "Reading the spools a printer read",
+-  "materials.merge.none": "This material has no spool a printer read.",
++  "materials.merge.reading": "Reading the tagged spools",
++  "materials.merge.none": "This material has no spool read from an NFC tag.",
+   "materials.spools.empty.heading": "No spools of this material",
+   "materials.spools.empty.description": "Add a spool to see it here.",
+   "materials.edit.title": "Edit spool {id}",
+@@ -381,6 +381,7 @@
+   "materials.header.inUse": "Already assigned",
+   "materials.printer.none": "No material assigned",
+   "materials.printer.fromMaterials": "From Materials",
++  "materials.reader.nfcTitle": "Read from the spool NFC tag by a tag reader",
+   "materials.printer.nfcBadge": "NFC",
+   "materials.printer.nfcTitle": "Read from the spool NFC tag by the printer",
+   "materials.printer.weight": "{left} / {full} g",
+@@ -410,7 +411,7 @@
+   "error.materials/LOCATIONS_FULL": "The module already keeps 100 locations. Delete one under Settings, Extensions, Materials first.",
+   "error.materials/MATERIAL_IN_USE": "Spools still use this material.",
+   "error.materials/MATERIAL_INVALID": "One field of this material is outside what the module accepts.",
+-  "error.materials/MERGE_REFUSED": "Only a spool added by hand merges, into a spool a printer read of the same material.",
++  "error.materials/MERGE_REFUSED": "Only a spool added by hand merges, into a tagged spool of the same material.",
+   "error.materials/NO_PRINCIPAL": "The server could not say who is asking, so it refused the call.",
+   "error.materials/NOT_FOUND": "Nothing has that id.",
+   "error.materials/NOT_OPERATOR": "You need permission to operate this printer.",
+@@ -421,5 +422,7 @@
+   "error.materials/SPOOL_ON_ANOTHER_TOOL": "This spool is on another printer tool. Unassign it there first.",
+   "error.materials/SPOOL_INVALID": "One field of this spool is outside what the module accepts.",
+   "error.materials/STORE_FAILED": "The record store did not answer. Try again in a moment.",
++  "error.materials/TAG_TAKEN": "Another spool carries this tag. Say whether that spool is archived or kept.",
++  "error.materials/TAGGED_BY_PRINTER": "A spool a printer reads keeps the tag the printer reads.",
+   "error.materials/TOOL_REFUSED": "The material on this tool cannot be changed in the printer's current state."
+ }
+diff --git a/extensions/materials/ui/src/material-page/is-tagged.ts b/extensions/materials/ui/src/material-page/is-tagged.ts
+new file mode 100644
+index 00000000..319d6785
+--- /dev/null
++++ b/extensions/materials/ui/src/material-page/is-tagged.ts
+@@ -0,0 +1,8 @@
++import type { Spool } from '../api';
++
++/**
++ * A spool whose uuid is the one on its NFC tag: a printer read it, or a tag
++ * reader registered it. A spool added by hand is not tagged.
++ */
++export const isTagged = (spool: Pick<Spool, 'source'>): boolean =>
++  spool.source === 'printer' || spool.source === 'reader';
+diff --git a/extensions/materials/ui/src/material-page/material-page.svelte b/extensions/materials/ui/src/material-page/material-page.svelte
+index 1e65d5bc..6ef0d94e 100644
+--- a/extensions/materials/ui/src/material-page/material-page.svelte
++++ b/extensions/materials/ui/src/material-page/material-page.svelte
+@@ -64,6 +64,7 @@
+   import { unloadFilament } from '../printer-material/tool-offer';
+   import EditSpoolDialog from './edit-spool-dialog.svelte';
+   import SpoolTable from './spool-table.svelte';
++  import { isTagged } from './is-tagged';
+ 
+   const host = heldHost();
+   const t = host.t;
+@@ -623,8 +624,7 @@
+               {busy}
+               {printers}
+               {tools}
+-              mergeable={next !== undefined ||
+-                spools.some((s) => s.source === 'printer')}
++              mergeable={next !== undefined || spools.some(isTagged)}
+               onassign={(spool: Spool) => (assigning = spool)}
+               onunassign={(spool: Spool) => void unassignSpool(spool)}
+               onunload={(spool: Spool) => void unloadSpool(spool)}
+diff --git a/extensions/materials/ui/src/material-page/material-page.svelte.test.ts b/extensions/materials/ui/src/material-page/material-page.svelte.test.ts
+index 6dcaf756..6baa142c 100644
+--- a/extensions/materials/ui/src/material-page/material-page.svelte.test.ts
++++ b/extensions/materials/ui/src/material-page/material-page.svelte.test.ts
+@@ -1911,6 +1911,46 @@ describe('a spool and the printers', () => {
+     await expect.element(page.getByText('note 1')).not.toBeInTheDocument();
+   });
+ 
++  it('badges a spool a tag reader registered and merges a manual spool into it', async () => {
++    const stub = started(
++      'a',
++      standard({
++        [`${M}/materials/a/spools`]: [
++          {
++            status: 200,
++            body: {
++              spools: [spool(1), spool(5, { source: 'reader' })],
++              total: 2,
++            },
++          },
++        ],
++        [`${M}/spools/1/merge`]: [
++          { status: 200, body: spool(5, { source: 'reader' }) },
++        ],
++      }),
++    );
++    await draw(stub);
++
++    // The reader spool carries the NFC badge, with its own title.
++    await expect
++      .element(page.getByTitle('Read from the spool NFC tag by a tag reader'))
++      .toBeVisible();
++
++    // The manual spool may merge into it, as into a printer spool.
++    await page
++      .getByRole('button', { name: 'Merge spool 1 into an NFC spool' })
++      .click();
++    const dialog = page.getByRole('dialog');
++    await dialog.getByRole('radio', { name: /Spool #5/u }).click();
++    await dialog.getByRole('button', { name: 'Merge' }).click();
++
++    await expect
++      .poll(() => stub.calls.find((c) => c.url.endsWith('/spools/1/merge')))
++      .toBeDefined();
++    const sent = stub.calls.find((c) => c.url.endsWith('/spools/1/merge'))!;
++    expect(JSON.parse(sent.body!)).toEqual({ into: 5 });
++  });
++
+   it('offers a merge while later pages may hold a printer spool, and lists it', async () => {
+     const stub = started(
+       'a',
+@@ -1955,7 +1995,9 @@ describe('a spool and the printers', () => {
+ 
+     const dialog = page.getByRole('dialog');
+     await expect
+-      .element(dialog.getByText('This material has no spool a printer read.'))
++      .element(
++        dialog.getByText('This material has no spool read from an NFC tag.'),
++      )
+       .toBeVisible();
+     await expect
+       .element(dialog.getByRole('button', { name: 'Merge' }))
+diff --git a/extensions/materials/ui/src/material-page/merge-spool-dialog.svelte b/extensions/materials/ui/src/material-page/merge-spool-dialog.svelte
+index 0a731e0f..5dbfe463 100644
+--- a/extensions/materials/ui/src/material-page/merge-spool-dialog.svelte
++++ b/extensions/materials/ui/src/material-page/merge-spool-dialog.svelte
+@@ -1,11 +1,11 @@
+ <!--
+-  Says that a spool added by hand and a spool a printer read off its NFC tag
+-  are one spool. The person picks the printer spool, and the dialog names
+-  both before the merge. The printer spool stays, and the other leaves the
+-  list.
++  Says that a spool added by hand and a spool read off its NFC tag, by a
++  printer or a tag reader, are one spool. The person picks the tagged spool,
++  and the dialog names both before the merge. The tagged spool stays, and the
++  other leaves the list.
+ 
+   The page lists the spools a page at a time, so the dialog reads the pages
+-  the page has not read yet. It offers every printer spool of the material.
++  the page has not read yet. It offers every tagged spool of the material.
+ -->
+ <script lang="ts">
+   import {
+@@ -25,6 +25,7 @@
+   import { untrack } from 'svelte';
+ 
+   import type { MaterialsService, Spool } from '../api';
++  import { isTagged } from './is-tagged';
+   import { heldHost } from '../host';
+   import FaultNote from '../materials-page/fault-note.svelte';
+   import { OWN_MODULE } from '../own-module';
+@@ -56,11 +57,11 @@
+   const uid = $props.id();
+ 
+   let into = $state<number | undefined>(undefined);
+-  /** The printer spools of the material, undefined while they are read. */
++  /** The tagged spools of the material, undefined while they are read. */
+   let targets = $state.raw<readonly Spool[] | undefined>(undefined);
+   let readFault = $state.raw<unknown>(undefined);
+ 
+-  // Each opening reads the rest of the pages and starts on the first printer
++  // Each opening reads the rest of the pages and starts on the first tagged
+   // spool. Closing the dialog stops the read.
+   $effect(() => {
+     const opened = spool;
+@@ -85,9 +86,7 @@
+       };
+       read().then(
+         () => {
+-          targets = all.filter(
+-            (s) => s.source === 'printer' && s.archived_at == null,
+-          );
++          targets = all.filter((s) => isTagged(s) && s.archived_at == null);
+           into = targets[0]?.id;
+         },
+         (thrown: unknown) => {
+diff --git a/extensions/materials/ui/src/material-page/spool-table.svelte b/extensions/materials/ui/src/material-page/spool-table.svelte
+index 1b6fe14e..31241388 100644
+--- a/extensions/materials/ui/src/material-page/spool-table.svelte
++++ b/extensions/materials/ui/src/material-page/spool-table.svelte
+@@ -1,6 +1,6 @@
+ <!--
+-  The spools of one material: the id, with an NFC badge on a spool a printer
+-  read, the package it came as with its empty weight, the weight left as a bar
++  The spools of one material: the id, with an NFC badge on a spool a printer or
++  a tag reader read, the package it came as with its empty weight, the weight left as a bar
+   against the full weight, the printer tool it is on, where it
+   is kept and the notes. The actions are drawn only when the person may write,
+   and so is the box that leads each row: ticked rows are deleted together,
+@@ -17,7 +17,7 @@
+   printer page shows that tool. A spool on a tool that is there has what the
+   printer's Tools tab offers on that tool: Unassign, Unload, or disabled with
+   the reason behind an info mark. A spool added by hand that is on no tool
+-  may be merged into a spool a printer read.
++  may be merged into a spool a printer or a tag reader read.
+ -->
+ <script lang="ts">
+   import {
+@@ -39,6 +39,7 @@
+   } from '@prusa/connect-ui/primitives';
+ 
+   import type { Detail, Printer, PrinterTools, Spool } from '../api';
++  import { isTagged } from './is-tagged';
+   import { heldHost } from '../host';
+   import { OWN_MODULE } from '../own-module';
+   import ToolIcon from '../printer-material/tool-icon.svelte';
+@@ -206,10 +207,12 @@
+           <span class={NAME}>{t('materials.spools.id')}</span>
+           <span class="flex items-center gap-2">
+             {spool.id}
+-            {#if spool.source === 'printer'}
++            {#if isTagged(spool)}
+               <Badge
+                 variant="secondary"
+-                title={t('materials.printer.nfcTitle')}
++                title={spool.source === 'reader'
++                  ? t('materials.reader.nfcTitle')
++                  : t('materials.printer.nfcTitle')}
+               >
+                 {t('materials.printer.nfcBadge')}
+               </Badge>

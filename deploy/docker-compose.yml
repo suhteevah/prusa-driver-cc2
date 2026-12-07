@@ -1,0 +1,45 @@
+# Docker Compose (or podman-compose) for Prusa Connect Local with the Elegoo
+# CC2 driver compiled in. Modelled on upstream's docker/server/server.yml.
+#
+#   ./build-image.sh <path to prusa-connect checkout> <TAG>
+#   PCL_CC2_TAG=<TAG> docker compose up -d
+#
+# Then open http://<SERVER_IP>:8080 and run the first-run wizard (docs/GUIDE.md).
+
+services:
+  prusa-connect:
+    image: localhost/prusa-connect-cc2:${PCL_CC2_TAG:?set PCL_CC2_TAG to the tag build-image.sh used}
+    container_name: prusa-connect
+    restart: unless-stopped
+    ports:
+      - "8080:8080"          # web app + API
+      - "9464:9464"          # metrics, if you turn them on in the wizard as :9464
+      - "13514:13514/udp"    # optional: printer logs module, Buddy-firmware printers only
+      - "8514:8514/udp"      # optional: same, metrics
+    environment:
+      TZ: Etc/UTC
+    volumes:
+      - ./config.yaml:/config/config.yaml:ro
+      - prusa_connect_config:/config/config.d   # the wizard's answers live here
+      - prusa_connect_data:/data
+      - prusa_connect_files:/files
+      - prusa_connect_storage:/storage
+    tmpfs:
+      - /tmp
+    healthcheck:
+      test: ["CMD", "/prusa_connect", "core", "healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+
+volumes:
+  prusa_connect_config:
+  prusa_connect_data:
+  prusa_connect_files:
+  prusa_connect_storage:

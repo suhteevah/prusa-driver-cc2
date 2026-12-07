@@ -1,0 +1,50 @@
+# Podman quadlet for Prusa Connect Local with the Elegoo CC2 driver compiled in.
+#
+# Install:
+#   sudo mkdir -p /opt/prusa-connect
+#   sudo cp config.yaml /opt/prusa-connect/config.yaml
+#   sudo cp prusa-connect.container /etc/containers/systemd/
+#   sudo systemctl daemon-reload
+#   sudo systemctl start prusa-connect
+#
+# The image is the one build-image.sh makes; bump the tag here after each
+# rebuild, then `systemctl daemon-reload && systemctl restart prusa-connect`.
+# A quadlet recreates the container on every restart, so anything copied into
+# it with `podman cp` is gone after a restart.
+
+[Unit]
+Description=Prusa Connect Local with the Elegoo CC2 driver
+After=network-online.target
+Wants=network-online.target
+
+[Container]
+Image=localhost/prusa-connect-cc2:<TAG>
+ContainerName=prusa-connect
+# Web app + API. Change the host side (left) if 8080 is taken.
+PublishPort=8080:8080
+# Prometheus metrics; only if you answered the wizard's metrics question with :9464.
+PublishPort=9464:9464
+# Optional: the "Prusa printer logs" module (buddy-debug-logs). The CC2 driver
+# sends its event log to 127.0.0.1:13514 inside the container, so these two are
+# only needed for Prusa Buddy-firmware printers sending from the LAN.
+PublishPort=13514:13514/udp
+PublishPort=8514:8514/udp
+Volume=/opt/prusa-connect/config.yaml:/config/config.yaml:ro,Z
+# config.d holds what the first-run wizard writes (setup.yaml). Keep it.
+Volume=prusa-connect-config:/config/config.d
+Volume=prusa-connect-storage:/storage
+Volume=prusa-connect-data:/data
+Volume=prusa-connect-files:/files
+Tmpfs=/tmp
+ReadOnly=true
+DropCapability=ALL
+NoNewPrivileges=true
+Environment=TZ=Etc/UTC
+
+[Service]
+Restart=always
+# The first start runs database migrations; give it time.
+TimeoutStartSec=600
+
+[Install]
+WantedBy=multi-user.target default.target
